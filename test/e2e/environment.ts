@@ -56,6 +56,7 @@ const manifest: { presets: object[]; environment?: { required: boolean; lock: Lo
 let queue: { jobId: string; workflow: object }[] = [];
 let claims = 0;
 let beat: Heartbeat | null = null;
+let beatAt = 0;
 const finished = new Map<string, string>();
 
 const server = Bun.serve({
@@ -69,6 +70,7 @@ const server = Bun.serve({
     const path = new URL(req.url).pathname.replace("/api/internal/hosts/e2e", "");
     if (path === "/heartbeat") {
       beat = (await req.json()) as Heartbeat;
+      beatAt = Date.now();
       return Response.json({ pendingJobs: queue.length });
     }
     if (path === "/manifest") return Response.json(manifest);
@@ -130,6 +132,10 @@ async function stopApp(): Promise<void> {
 async function api(path: string, body?: object): Promise<Record<string, unknown>> {
   const res = await fetch(`http://127.0.0.1:${uiPort}/api/${path}`, {
     method: body ? "POST" : "GET",
+    // The app closes a connection left idle, and one closed just as it is used
+    // again never answers.
+    keepalive: false,
+    signal: AbortSignal.timeout(30_000),
     ...(body
       ? { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }
       : {}),
@@ -432,6 +438,7 @@ try {
   await scenario();
   log(`${name}: all good`);
 } catch (err) {
+  console.error(`last heartbeat ${Math.round((Date.now() - beatAt) / 1000)} s ago`);
   const lines = (await Bun.file(join(root, "app.log")).text()).split("\n");
   console.error(
     lines
