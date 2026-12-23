@@ -189,11 +189,11 @@ function send(jobId: string, nodes: object): void {
   });
 }
 
-const picture = (size: number, blurs: number) => {
+const picture = (size: number, blurs: number, color = 255) => {
   const nodes: Record<string, object> = {
     "0": {
       class_type: "EmptyImage",
-      inputs: { width: size, height: size, batch_size: 1, color: 255 },
+      inputs: { width: size, height: size, batch_size: 1, color },
     },
   };
   for (let at = 1; at <= blurs; at += 1) {
@@ -208,7 +208,9 @@ const picture = (size: number, blurs: number) => {
   };
   return nodes;
 };
-const slowPicture = () => picture(2048, 20);
+/** A new colour each time, or ComfyUI answers from its cache at once. */
+let colour = 0;
+const slowPicture = () => picture(2048, 20, (colour += 1));
 const videoFromNothing = { "1": { class_type: H3, inputs: {} } };
 
 async function makeLocks(): Promise<{ old: Lock; next: Lock; broken: Lock }> {
