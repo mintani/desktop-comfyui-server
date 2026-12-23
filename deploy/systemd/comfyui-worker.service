@@ -1,0 +1,31 @@
+# A worker on a Linux machine, without Docker. docs/headless.md has the steps.
+[Unit]
+Description=ComfyUI worker
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=comfyui
+WorkingDirectory=/opt/desktop-comfyui-server
+# Settings and server credentials. Readable by root only (chmod 600).
+EnvironmentFile=/etc/comfyui-worker.env
+Environment=DATA_DIR=/var/lib/comfyui-worker
+Environment=COMFY_MANAGED=true
+Environment=COMFY_AUTOSTART=true
+Environment=UI_ENABLED=false
+ExecStart=/usr/local/bin/bun src/index.ts
+Restart=on-failure
+RestartSec=10
+# Time to hand the running job back and stop ComfyUI.
+TimeoutStopSec=30
+
+StateDirectory=comfyui-worker
+StateDirectoryMode=0700
+# Custom nodes are other people's code: keep them out of the rest of the machine.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
