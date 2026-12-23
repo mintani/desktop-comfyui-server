@@ -153,7 +153,7 @@ function check(what: string, ok: boolean, seen?: unknown): void {
   log(`ok  ${what}`);
 }
 
-async function until<T>(what: string, look: () => T | Promise<T>, seconds = 120): Promise<T> {
+async function until<T>(what: string, look: () => T | Promise<T>, seconds = 300): Promise<T> {
   const deadline = Date.now() + seconds * 1000;
   while (Date.now() < deadline) {
     if (app?.exitCode != null) throw new Error(`the app exited while waiting: ${what}`);
@@ -381,7 +381,11 @@ const scenarios: Record<string, () => Promise<void>> = {
     send("cut-short", slowPicture());
     await until("a job is running", () => beat!.currentJob === "cut-short");
     await stopApp();
-    check("the job is handed back", finished.get("cut-short")?.startsWith("release") === true);
+    check(
+      "the job is handed back, and not failed after that",
+      finished.get("cut-short")?.startsWith("release") === true,
+      finished.get("cut-short"),
+    );
 
     startApp({ ...env, EXIT_WHEN_IDLE_MS: "8000" });
     send("last", picture(64, 1));

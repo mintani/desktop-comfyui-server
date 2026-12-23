@@ -58,6 +58,8 @@ const reportedBlocks = new Map<string, string>();
 const claimBlocks = new Map<string, string | null>();
 /** The job being worked on, for handing it back when the machine goes away. */
 let inFlight: { server: UpstreamServer; jobId: string } | null = null;
+/** The job in flight was handed back, so what becomes of it here is not news. */
+let released = false;
 let running = false;
 /** True while `pollLoop` is between its start and its `finally`. */
 let loopActive = false;
@@ -209,6 +211,7 @@ async function claimNext(): Promise<{ server: UpstreamServer; job: ClaimedJob } 
  * to `complete`, which carries the values either way.
  */
 async function deliver(server: UpstreamServer, jobId: string, result: RunResult): Promise<void> {
+  if (released) throw new Error("the job was handed back");
   const primary = result.outputs.find((output) => output.kind === "video") ?? result.outputs[0];
   if (primary) await uploadResult(server, jobId, primary.url);
   await reportComplete(server, jobId, result.data);
@@ -258,6 +261,7 @@ async function processJob(server: UpstreamServer, claimed: ClaimedJob) {
       console.log(`[worker] job ${claimed.jobId} completed`);
       return;
     } catch (err) {
+      if (released) return;
       const reason = message(err);
 
       if (attempt < tries && running && !(err instanceof RunStoppedError)) {
@@ -302,6 +306,7 @@ async function processServerWorkflowJob(
     completeJob(job, result.outputs, result.data);
     console.log(`[worker] job ${claimed.jobId} completed`);
   } catch (err) {
+    if (released) return;
     const reason = message(err);
     console.error(`[worker] job ${claimed.jobId} failed: ${reason}`);
     failJob(job, reason);
@@ -441,7 +446,9 @@ async function syncWithUpstreams() {
 
 /** Give the job in flight back to its server. For shutting down. */
 export async function releaseInFlight(): Promise<void> {
-  if (inFlight) await releaseJob(inFlight.server, inFlight.jobId);
+  if (!inFlight) return;
+  released = true;
+  await releaseJob(inFlight.server, inFlight.jobId);
 }
 
 export function stopAgent(): void {
