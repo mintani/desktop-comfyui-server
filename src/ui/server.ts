@@ -14,6 +14,7 @@ import {
 } from "../config";
 import {
   environmentSnapshot,
+  lockAddress,
   repairEnvironment,
   requestRollBack,
   retryEnvironment,
@@ -201,9 +202,11 @@ async function handleUpstreamsSave(req: Request): Promise<Response> {
         hostId,
         secret,
         enabled: input.enabled ?? previous?.enabled ?? true,
-        // Permission was given to the server at the old address, not to this one.
+        // Permission was given to the server at the old address, not to this one,
+        // and the page sends the box along as it was ticked for that one.
         acceptEnvironment:
-          input.acceptEnvironment ?? (previous?.url === url && previous.acceptEnvironment),
+          (!previous || previous.url === url) &&
+          (input.acceptEnvironment ?? previous?.acceptEnvironment ?? false),
       };
     });
 
@@ -353,6 +356,7 @@ async function handleEnvironmentSave(req: Request): Promise<Response> {
       }
     }
 
+    if (body.lockSource) lockAddress(body.lockSource.trim());
     const modelsDir = (body.modelsDir ?? current.modelsDir).trim();
     if (body.modelsDir !== undefined && modelsDir && !existsSync(modelsDir)) {
       return fail(`no such folder: ${modelsDir}`);

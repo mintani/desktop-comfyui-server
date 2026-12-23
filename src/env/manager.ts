@@ -15,10 +15,11 @@ import { COMFY_ACCELERATOR, COMFY_AUTOSTART, COMFY_URL, MODEL_SYNC_INTERVAL_MS }
 import { pushEvent } from "../events";
 import { getUnreadModels, modelTasks, syncModels } from "../models";
 import { forgetObjectInfo, missingNodes } from "../object-info";
+import { publicReason, shortAddress } from "../redact";
 import { loadSettings } from "../settings";
 import { latestStatus, refreshStatus } from "../status";
 import { isPrivateHost, readJson } from "../upstream";
-import { buildEnv, findDrift, installedLock } from "./build";
+import { buildEnv, checkModelsDir, findDrift, installedLock, readUsableState } from "./build";
 import { splitCommand } from "../command";
 import { closeGate, openGate } from "./gate";
 import { managedPort } from "./launch";
@@ -34,12 +35,12 @@ import {
   writeWantedLock,
 } from "./store";
 import { chooseTarget, driverProblem, hostPlatform, readDriver } from "./target";
-import { verifyEnv, waitUntilReady } from "./verify";
+import { CheckFailed, verifyEnv, waitUntilReady } from "./verify";
 import { compareVersions, cudaOf } from "./versions";
 import type { Manifest } from "../models";
 import type { Settings } from "../settings";
 import type { BlockedPreset, EnvironmentReport, Lock } from "./schema";
-import type { EnvState, InstalledEnv } from "./store";
+import type { EnvState, InstalledEnv, LockSource, WantedLock } from "./store";
 
 /** What an update is doing right now. */
 export type EnvStep = "python" | "packages" | "sources" | "waiting" | "checking" | "switching";
@@ -49,7 +50,13 @@ const LOCK_LIMIT = 8 * 1024 * 1024;
 const REASON_LIMIT = 500;
 const BUSY = "the environment is being updated already";
 
-type Offer = { server: string; lock: Lock | null; error?: string };
+type Offer = {
+  server: string;
+  url: string;
+  hostId: string;
+  lock?: Lock | null;
+  error?: string;
+};
 
 let offers: Offer[] = [];
 let state: EnvState = { current: null, previous: null, rejected: null };
@@ -68,7 +75,7 @@ let timer: ReturnType<typeof setInterval> | null = null;
 let stopping = false;
 
 function message(err: unknown): string {
-  return (err instanceof Error ? err.message : String(err)).slice(0, REASON_LIMIT);
+  return publicReason(err).slice(0, REASON_LIMIT);
 }
 
 async function setState(next: EnvState): Promise<void> {
@@ -81,39 +88,91 @@ async function setState(next: EnvState): Promise<void> {
 // Which lock
 // ---------------------------------------------------------------------------
 
-/** Read a lock from a path or a URL a person gave. */
-export async function loadLock(source: string): Promise<Lock> {
-  if (!/^[a-z]+:\/\//i.test(source)) return parseLock(JSON.parse(await readFile(source, "utf8")));
+const isAddress = (source: string) => /^[a-z]+:\/\//i.test(source);
 
-  const url = new URL(source);
+/** The address in a lock source, or `null` for a path. Throws when it will not do. */
+export function lockAddress(source: string): URL | null {
+  if (!isAddress(source)) return null;
+  const url = URL.parse(source);
+  if (!url) throw new Error("the lock's address is not a URL");
+  if (url.username || url.password) {
+    throw new Error("the lock's address must not carry a username or password");
+  }
   if (url.protocol !== "https:" && !(url.protocol === "http:" && isPrivateHost(url.hostname))) {
     throw new Error("a lock is fetched over https:// (or http:// on a private network)");
+  }
+  return url;
+}
+
+/** Read a lock from a path or a URL a person gave. */
+export async function loadLock(source: string): Promise<Lock> {
+  const url = lockAddress(source);
+  if (!url) {
+    const text = await readFile(source, "utf8").catch((err: NodeJS.ErrnoException) => {
+      throw new Error(`the file cannot be read (${err.code})`, { cause: err });
+    });
+    return parseLock(JSON.parse(text));
   }
   const res = await fetch(url, { signal: AbortSignal.timeout(30_000) });
   if (!res.ok) throw new Error(`fetching the lock failed: HTTP ${res.status}`);
   return parseLock(await readJson(res, LOCK_LIMIT));
 }
 
-/** The lock to run, or the last one received when nobody offers any right now. */
-async function findWantedLock(settings: Settings): Promise<Lock | null> {
+/** Whether a lock from `source` may be installed, by the settings as they are now. */
+function isAllowed(settings: Settings, source: LockSource): boolean {
+  if (source === "person") return true;
+  return settings.upstreams.some(
+    (server) =>
+      server.enabled &&
+      server.acceptEnvironment &&
+      server.url.replace(/\/$/, "") === source.url &&
+      server.hostId === source.hostId,
+  );
+}
+
+/** The lock to run, or the last one received when its server is out of reach. */
+async function findWantedLock(settings: Settings): Promise<WantedLock | null> {
   const { lockSource } = settings.environment;
   if (lockSource) {
-    return loadLock(lockSource).catch((err: unknown) => {
-      throw new Error(`cannot use the lock at ${lockSource}: ${message(err)}`, { cause: err });
+    const lock = await loadLock(lockSource).catch((err: unknown) => {
+      const where = isAddress(lockSource)
+        ? shortAddress(lockSource)
+        : lockSource.split(/[\\/]/).at(-1);
+      throw new Error(`cannot use the lock at ${where}: ${message(err)}`, { cause: err });
     });
+    return { source: "person", lock };
   }
-  const [offer] = offers;
+
+  const offer = offers.find((one) => isAllowed(settings, one));
   if (offer?.error) throw new Error(`cannot use the lock from ${offer.server}: ${offer.error}`);
-  return offer?.lock ?? readWantedLock();
+  if (offer?.lock) {
+    return { source: { url: offer.url, hostId: offer.hostId }, lock: offer.lock };
+  }
+  const kept = await readWantedLock();
+  return kept && isAllowed(settings, kept.source) ? kept : null;
 }
 
 // ---------------------------------------------------------------------------
 // Installing and switching
 // ---------------------------------------------------------------------------
 
-async function waitForIdleComfy(): Promise<void> {
+/** Nobody wants the change any more: another mode was chosen, or permission is gone. */
+class Withdrawn extends Error {
+  constructor() {
+    super("the update is not wanted any more");
+  }
+}
+
+type StillWanted = () => Promise<boolean>;
+
+const isManaged: StillWanted = async () => (await loadSettings()).environment.mode === "managed";
+
+/** Wait until ComfyUI has nothing to do, as long as there is still a reason to. */
+async function waitForIdleComfy(stillWanted: StillWanted): Promise<void> {
+  step = "waiting";
   for (;;) {
     const { comfyStatus, queuePending } = await refreshStatus();
+    if (!(await stillWanted())) throw new Withdrawn();
     if (comfyStatus !== "busy" && queuePending === 0) return;
     await Bun.sleep(2000);
   }
@@ -134,37 +193,52 @@ async function switchTo(next: EnvState): Promise<void> {
   const before = state;
   const wasRunning = isComfyOurs();
   await stopComfy();
-  await setState(next);
-  forgetObjectInfo();
-  if (!wasRunning) return;
-
   try {
-    await startAndWait();
+    await setState(next);
+    forgetObjectInfo();
+    if (!wasRunning) return;
+    await startAndWait().catch((err: unknown) => {
+      throw new CheckFailed(`ComfyUI did not start after the switch: ${message(err)}`, {
+        cause: err,
+      });
+    });
   } catch (err) {
     await stopComfy();
-    await setState(before);
-    if (before.current) await startAndWait();
-    throw new Error(`ComfyUI did not start after the switch: ${message(err)}`, { cause: err });
+    // What kept the change from being saved may keep this from being saved too.
+    // The old environment is started all the same.
+    await writeEnvState(before).catch((failure: unknown) => {
+      console.error(`[environment] could not save going back: ${message(failure)}`);
+    });
+    state = before;
+    currentLock = before.current ? await installedLock(before.current) : null;
+    if (wasRunning && before.current) await startAndWait();
+    throw err;
   }
 }
 
 /** Run `change` while no job is running and none can start. */
-async function betweenJobs<T>(change: () => Promise<T>): Promise<T> {
+async function betweenJobs<T>(stillWanted: StillWanted, change: () => Promise<T>): Promise<T> {
   step = "waiting";
   await closeGate();
   try {
-    await waitForIdleComfy();
+    await waitForIdleComfy(stillWanted);
     return await change();
   } finally {
     openGate();
   }
 }
 
-/** Failing here is worth another try later, unlike {@link CheckFailed}. */
-class CheckFailed extends Error {}
-
-/** Build, check and switch to a lock. The environment in use survives a failure. */
-export async function installLock(lock: Lock, target: string, settings: Settings): Promise<void> {
+/**
+ * Build, check and switch to a lock. The environment in use survives a failure.
+ * Installing takes minutes, so `stillWanted` is asked again before anything of
+ * the new environment runs, and before it takes over.
+ */
+export async function installLock(
+  lock: Lock,
+  target: string,
+  settings: Settings,
+  stillWanted: StillWanted = async () => true,
+): Promise<void> {
   const started = Date.now();
   let env: InstalledEnv | null = null;
   try {
@@ -173,16 +247,14 @@ export async function installLock(lock: Lock, target: string, settings: Settings
       console.log(`[environment] ${lockId(lock).slice(0, 12)}: ${name}`);
     });
     env = built;
-    await betweenJobs(async () => {
-      try {
-        step = "checking";
-        console.log(`[environment] checking ${built.dir}`);
-        await verifyEnv(built, settings);
-        step = "switching";
-        await switchTo({ current: built, previous: state.current, rejected: null });
-      } catch (err) {
-        throw new CheckFailed(message(err), { cause: err });
-      }
+    await betweenJobs(stillWanted, async () => {
+      step = "checking";
+      console.log(`[environment] checking ${built.dir}`);
+      await verifyEnv(built, settings);
+      // The gate holds back jobs, not someone using ComfyUI's own page.
+      await waitForIdleComfy(stillWanted);
+      step = "switching";
+      await switchTo({ current: built, previous: state.current, rejected: null });
     });
   } catch (err) {
     if (env && state.current?.dir !== env.dir) await removeEnv(env);
@@ -200,10 +272,15 @@ export async function installLock(lock: Lock, target: string, settings: Settings
 /** Read what is on disk. Called before anything else here. */
 export async function openEnvironment(): Promise<boolean> {
   if (!(await takeOwnership())) return false;
-  state = await readEnvState();
+  const saved = await readEnvState();
+  state = await readUsableState();
   currentLock = state.current ? await installedLock(state.current) : null;
-  // What an install cut short by a power loss or a stop has left behind.
-  await pruneEnvs(state);
+  if (saved.current && saved.current.dir !== state.current?.dir) {
+    console.warn(`[environment] ${saved.current.dir} is gone or cannot be read`);
+  }
+  // What an install cut short by a power loss or a stop has left behind. An
+  // environment that cannot be read stays until there is another.
+  await pruneEnvs(saved);
   return true;
 }
 
@@ -222,19 +299,22 @@ async function bringUpToDate(settings: Settings, repair: boolean): Promise<void>
     if ((await refreshStatus()).comfyStatus === "unavailable") await startComfy();
   };
 
-  let lock: Lock | null;
+  let wanted: WantedLock | null;
   try {
-    lock = await findWantedLock(settings);
+    wanted = await findWantedLock(settings);
   } catch (err) {
     // Not knowing what is wanted is no reason to leave the machine idle.
     await autostart();
     throw err;
   }
-  if (!lock) {
+  if (!wanted) {
+    wantedId = null;
     await autostart();
+    drift = state.current ? await findDrift(state.current) : null;
     return;
   }
-  await writeWantedLock(lock);
+  const { lock, source } = wanted;
+  await writeWantedLock(wanted);
   const id = lockId(lock);
   wantedId = id;
   if (lock.models.length > 0) void syncModels("environment", lock.models);
@@ -249,13 +329,28 @@ async function bringUpToDate(settings: Settings, repair: boolean): Promise<void>
   const { rejected } = state;
   if (rejected?.lockId === id && (rejected.final || rejected.attempts >= MAX_ATTEMPTS)) return;
 
+  // A drive that is not plugged in says nothing about the lock.
+  await checkModelsDir(modelsDirFor(settings));
+
+  const stillWanted = async () => {
+    const now = await loadSettings();
+    return (
+      now.environment.mode === "managed" &&
+      now.environment.lockSource === settings.environment.lockSource &&
+      isAllowed(now, source)
+    );
+  };
   try {
-    await installLock(lock, await targetFor(lock), settings);
+    await installLock(lock, await targetFor(lock), settings, stillWanted);
     pushEvent("environment-updated", { name: lock.name });
     await autostart();
   } catch (err) {
     // Cut short by this process ending, which says nothing about the lock.
     if (stopping) return;
+    if (err instanceof Withdrawn) {
+      console.log(`[environment] ${id.slice(0, 12)}: ${err.message}`);
+      return;
+    }
     const attempts = rejected?.lockId === id ? rejected.attempts + 1 : 1;
     const final = err instanceof CheckFailed;
     const reason = message(err);
@@ -313,7 +408,7 @@ export function repairEnvironment(): void {
 }
 
 /** Go back to the environment before this one, and stay there. */
-export function rollBack(): Promise<void> {
+export function rollBack(stillWanted: StillWanted = async () => true): Promise<void> {
   if (step) throw new Error(BUSY);
   if (!state.previous) throw new Error("there is no environment to go back to");
 
@@ -321,7 +416,7 @@ export function rollBack(): Promise<void> {
     const { current, previous } = state;
     if (!current || !previous) return;
     try {
-      await betweenJobs(async () => {
+      await betweenJobs(stillWanted, async () => {
         step = "switching";
         await switchTo({
           current: previous,
@@ -343,7 +438,7 @@ export function rollBack(): Promise<void> {
 
 /** The same without waiting for it: a run in flight can take minutes to end. */
 export function requestRollBack(): void {
-  rollBack().catch((err: unknown) => {
+  rollBack(isManaged).catch((err: unknown) => {
     console.error(`[environment] rolling back failed: ${message(err)}`);
     problem = message(err);
   });

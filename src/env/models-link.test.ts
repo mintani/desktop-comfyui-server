@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { linkModels } from "./build";
@@ -22,7 +22,7 @@ async function userModels() {
 }
 
 test("deleting an environment leaves the user's models alone", async () => {
-  const env = await makeEnv("linked");
+  const env = await makeEnv("0123456789ab-linked");
   const models = await userModels();
   await linkModels(env, models.dir);
   expect(existsSync(envPath(env, "ComfyUI", "models", "loras", "mine.safetensors"))).toBe(true);
@@ -53,3 +53,28 @@ test("a folder that is not there is said to be missing", async () => {
   const env = await makeEnv("typo");
   await expect(linkModels(env, join(tmpdir(), "no-such-folder"))).rejects.toThrow("no such");
 });
+
+test("only folders this app named are cleared away", async () => {
+  const foreign = await makeEnv("my-conda-env");
+  const leftover = await makeEnv("0123456789ab-m1abc2de");
+  await pruneEnvs({ current: null, previous: null, rejected: null });
+  expect(existsSync(envPath(foreign))).toBe(true);
+  expect(existsSync(envPath(leftover))).toBe(false);
+});
+
+// A stand-in for a network folder, which a Windows junction cannot reach.
+const canLock = process.platform !== "win32" && process.getuid?.() !== 0;
+test.skipIf(!canLock)(
+  "a link that cannot be read through is refused, with the reason",
+  async () => {
+    const env = await makeEnv("unreadable");
+    const models = await userModels();
+    await chmod(models.dir, 0o000);
+    try {
+      await expect(linkModels(env, models.dir)).rejects.toThrow("cannot be read through a link");
+      expect(existsSync(envPath(env, "ComfyUI", "models"))).toBe(false);
+    } finally {
+      await chmod(models.dir, 0o700);
+    }
+  },
+);

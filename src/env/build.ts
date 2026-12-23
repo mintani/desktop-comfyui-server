@@ -1,26 +1,16 @@
 /** Putting a lock on disk, and checking later that it is still what is there. */
 
 import { existsSync } from "node:fs";
-import {
-  cp,
-  lstat,
-  mkdir,
-  readFile,
-  readdir,
-  readlink,
-  symlink,
-  unlink,
-  writeFile,
-} from "node:fs/promises";
+import { cp, lstat, mkdir, readFile, readdir, symlink, unlink, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { firstChanged, hashFiles, treeDigest, writeFiles } from "./archive";
 import { downloadSource } from "./github";
 import { lockId, parseLock } from "./schema";
-import { PATHS, envPath, removeEnv } from "./store";
+import { PATHS, envPath, readEnvState, removeEnv } from "./store";
 import { uv } from "./uv";
 import type { FileHashes, SourceFiles } from "./archive";
 import type { Lock, LockedPackage } from "./schema";
-import type { InstalledEnv } from "./store";
+import type { EnvState, InstalledEnv } from "./store";
 
 /** Folder under the environment to the hashes of what was unpacked there. */
 type Manifest = Record<string, FileHashes>;
@@ -112,30 +102,73 @@ export async function installedLock(env: InstalledEnv): Promise<Lock> {
   return parseLock(JSON.parse(await readFile(envPath(env, "lock.json"), "utf8")));
 }
 
+async function isReadable(env: InstalledEnv | null): Promise<boolean> {
+  return env !== null && (await installedLock(env).catch(() => null)) !== null;
+}
+
+/**
+ * What is installed, without what is not there any more: a folder deleted by
+ * hand, or one this version of the app cannot read, counts as not installed.
+ */
+export async function readUsableState(): Promise<EnvState> {
+  const { current, previous, rejected } = await readEnvState();
+  const back = (await isReadable(previous)) ? previous : null;
+  return (await isReadable(current))
+    ? { current, previous: back, rejected }
+    : { current: back, previous: null, rejected };
+}
+
+/** Make sure the models folder is there; one that is the app's own is created. */
+async function ensureModelsDir(modelsDir: string): Promise<void> {
+  const own = resolve(modelsDir) === join(PATHS.shared, "models");
+  // An own one, or one set for a container, where the volume starts out empty.
+  if (own || process.env.COMFY_MODELS_DIR) await mkdir(modelsDir, { recursive: true });
+  else if (!existsSync(modelsDir)) throw new Error(`no such models folder: ${modelsDir}`);
+}
+
+/** Link to a folder, and make sure it can be read that way. */
+async function linkFolder(folder: string, path: string): Promise<void> {
+  try {
+    // A junction needs no administrator rights on Windows. Ignored elsewhere.
+    await symlink(resolve(folder), path, "junction");
+    await readdir(path);
+  } catch (err) {
+    await unlink(path).catch(() => undefined);
+    // A junction cannot point at another machine.
+    throw new Error(
+      `${folder} cannot be read through a link, choose a folder on a drive of this machine` +
+        ` (${(err as NodeJS.ErrnoException).code ?? err})`,
+      { cause: err },
+    );
+  }
+}
+
+/** Find out that the models folder will not do before anything is installed. */
+export async function checkModelsDir(modelsDir: string): Promise<void> {
+  await ensureModelsDir(modelsDir);
+  const probe = join(PATHS.root, "link-check");
+  await unlink(probe).catch(() => undefined);
+  await linkFolder(modelsDir, probe);
+  await unlink(probe);
+}
+
 /**
  * Point the environment's `models` at the shared folder. A link rather than a
  * ComfyUI option, because custom nodes work out paths under `models` themselves.
  */
 export async function linkModels(env: InstalledEnv, modelsDir: string): Promise<void> {
-  const own = join(PATHS.shared, "models");
-  if (resolve(modelsDir) === own) {
-    await cp(envPath(env, "models-template"), own, { recursive: true, force: false });
-  } else if (process.env.COMFY_MODELS_DIR) {
-    // Set for a container, where the volume starts out empty.
-    await mkdir(modelsDir, { recursive: true });
-  } else if (!existsSync(modelsDir)) {
-    throw new Error(`no such models folder: ${modelsDir}`);
+  await ensureModelsDir(modelsDir);
+  if (resolve(modelsDir) === join(PATHS.shared, "models")) {
+    await cp(envPath(env, "models-template"), modelsDir, { recursive: true, force: false });
   }
 
   const link = envPath(env, "ComfyUI", "models");
   const existing = await lstat(link).catch(() => null);
   if (existing) {
     if (!existing.isSymbolicLink()) throw new Error(`${link} should be a link but is a folder`);
-    if (resolve(await readlink(link)) === resolve(modelsDir)) return;
     await unlink(link);
   }
-  // A junction needs no administrator rights on Windows. Ignored elsewhere.
-  await symlink(resolve(modelsDir), link, "junction");
+  await linkFolder(modelsDir, link);
 }
 
 const normalName = (name: string) => name.toLowerCase().replace(/[-_.]+/g, "-");

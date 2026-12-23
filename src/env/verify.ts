@@ -31,6 +31,12 @@ async function freePort(): Promise<number> {
   throw new Error("no free port to check the environment on");
 }
 
+/**
+ * ComfyUI ran and was found wanting. The same environment would be again, unlike
+ * after a full disk or a lost connection, so it is not tried a second time.
+ */
+export class CheckFailed extends Error {}
+
 /** Wait for ComfyUI to answer, or for `gaveUp` to say why it never will. */
 export async function waitUntilReady(url: string, gaveUp: () => string | null): Promise<void> {
   const deadline = Date.now() + COMFY_READY_TIMEOUT_MS;
@@ -119,7 +125,7 @@ async function tryOnce(env: InstalledEnv, settings: Settings): Promise<void> {
     if (missing.length > 0) throw new Error(`nodes are missing: ${missing.join(", ")}`);
   } catch (err) {
     for (const line of lines.slice(-LOG_LINES)) console.error(`[environment] ${line}`);
-    throw err;
+    throw new CheckFailed(err instanceof Error ? err.message : String(err), { cause: err });
   } finally {
     proc.kill();
     const killer = setTimeout(() => proc.kill("SIGKILL"), 8000);

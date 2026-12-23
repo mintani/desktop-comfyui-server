@@ -8,6 +8,7 @@
  */
 
 import { LANGS, isKey, lang, locale, onLangChange, setLang, t } from "./i18n";
+import { upstreamsToSave } from "./upstreams";
 import type { Key, Lang } from "./i18n";
 
 type RunMode = "accepting" | "local" | "paused";
@@ -1704,15 +1705,7 @@ el("servers-save").addEventListener("click", async () => {
   setNote(nodes.serversNote, t("servers.saving"));
 
   const result = await post("/api/upstreams", {
-    upstreams: (serverRows ?? []).map((row) => ({
-      id: row.id || undefined,
-      name: row.name,
-      url: row.url,
-      hostId: row.hostId,
-      // Blank means "keep the stored one"; the UI never receives secrets.
-      secret: row.secret,
-      enabled: row.enabled,
-    })),
+    upstreams: upstreamsToSave(serverRows ?? []),
   });
 
   if (!result.ok) {

@@ -5,6 +5,7 @@ import { MODEL_STALL_MS } from "./config";
 import { isPortableName, lockId, parseLock } from "./env/schema";
 import { pushEvent } from "./events";
 import { formatBytes } from "./outputs";
+import { publicReason } from "./redact";
 import { loadSettings } from "./settings";
 import { isPrivateHost, readJson } from "./upstream";
 import type { Lock } from "./env/schema";
@@ -430,12 +431,6 @@ export function modelTasks(): ModelTask[] {
   return [...tasks.values()];
 }
 
-/** Signed links are as good as a password while they last. */
-function reasonOf(err: unknown): string {
-  const text = err instanceof Error ? err.message : String(err);
-  return text.replace(/https?:\/\/\S+/g, "(URL)").slice(0, 300);
-}
-
 async function sizeOf(path: string): Promise<number | null> {
   const found = await stat(path).catch(() => null);
   return found?.isFile() ? found.size : null;
@@ -620,7 +615,7 @@ async function syncNow(): Promise<void> {
       console.log(`[models] ${key} ready`);
       tasks.delete(key);
     } catch (err) {
-      const reason = reasonOf(err);
+      const reason = publicReason(err).slice(0, 300);
       console.error(`[models] ${key} failed: ${reason}`);
       tasks.set(key, { ...task, state: "failed", reason });
     }

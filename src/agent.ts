@@ -426,7 +426,10 @@ export function startAgent(servers: UpstreamServer[]): void {
 
 async function syncWithUpstreams() {
   const servers = upstreams;
-  if (servers.length === 0) return;
+  if (servers.length === 0) {
+    offerLocks([]);
+    return;
+  }
   await Promise.all(
     servers.map(async (server) => {
       const manifest = await fetchManifest(server);
@@ -439,14 +442,23 @@ async function syncWithUpstreams() {
     servers.flatMap((server) => {
       const offer = manifests.get(serverKey(server))?.environment;
       return offer && server.acceptEnvironment
-        ? [{ server: server.name, lock: offer.lock, error: offer.error }]
+        ? [
+            {
+              server: server.name,
+              url: server.url,
+              hostId: server.hostId,
+              lock: offer.lock,
+              error: offer.error,
+            },
+          ]
         : [];
     }),
   );
   const known = servers.flatMap((server) => manifests.get(serverKey(server)) ?? []);
   if (known.length > 0) {
     const models = known.flatMap(({ presets }) => presets.flatMap((preset) => preset.models));
-    await syncModels("servers", models);
+    // Not waited for: a large download would hold up the report below.
+    void syncModels("servers", models);
   }
   await reportObjectInfo(COMFY_URL, servers);
 }

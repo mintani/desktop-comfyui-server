@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { splitCommand } from "../command";
 import { modelsDirFor } from "../comfy-dirs";
 import { COMFY_URL } from "../config";
-import { installedLock, linkModels, pythonPath } from "./build";
+import { installedLock, linkModels, pythonPath, readUsableState } from "./build";
 import { PATHS, envPath, readEnvState } from "./store";
 import { acceleratorOf } from "./target";
 import type { Settings } from "../settings";
@@ -99,7 +99,7 @@ export async function installedComfy(): Promise<{ command: string; dir: string }
 
 /** How to start the environment in use. */
 export async function currentLaunchSpec(settings: Settings): Promise<LaunchSpec> {
-  const { current } = await readEnvState();
+  const { current } = await readUsableState();
   if (!current) throw new Error("the managed ComfyUI is not installed yet");
   return launchSpec(current, settings, managedPort());
 }

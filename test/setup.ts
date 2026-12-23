@@ -10,3 +10,4 @@ process.env.COMFY_URL = `http://127.0.0.1:${probe.port}`;
 await probe.stop(true);
 
 process.env.MODEL_STALL_MS = "600";
+process.env.UI_PORT = "0";

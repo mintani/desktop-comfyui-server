@@ -53,7 +53,16 @@ async function writeJson(path: string, value: unknown): Promise<void> {
   await mkdir(PATHS.root, { recursive: true });
   const partial = `${path}.part`;
   await writeFile(partial, `${JSON.stringify(value, null, 2)}\n`);
-  await rename(partial, path);
+  // Windows refuses while a virus scanner has either file open, for a moment.
+  for (let tries = 1; ; tries += 1) {
+    try {
+      await rename(partial, path);
+      return;
+    } catch (err) {
+      if (tries === 5) throw err;
+      await Bun.sleep(100 * tries);
+    }
+  }
 }
 
 export async function readEnvState(): Promise<EnvState> {
@@ -69,13 +78,20 @@ export async function writeEnvState(state: EnvState): Promise<void> {
   await writeJson(PATHS.state, state);
 }
 
-export async function readWantedLock(): Promise<Lock | null> {
+/** Who a lock came from: a job server, or the person at this machine. */
+export type LockSource = { url: string; hostId: string } | "person";
+
+/** The last lock received, kept for when its source is out of reach. */
+export type WantedLock = { source: LockSource; lock: Lock };
+
+export async function readWantedLock(): Promise<WantedLock | null> {
   if (!existsSync(PATHS.wanted)) return null;
-  return parseLock(JSON.parse(await readFile(PATHS.wanted, "utf8")));
+  const { source, lock } = JSON.parse(await readFile(PATHS.wanted, "utf8")) as WantedLock;
+  return { source, lock: parseLock(lock) };
 }
 
-export async function writeWantedLock(lock: Lock): Promise<void> {
-  await writeJson(PATHS.wanted, lock);
+export async function writeWantedLock(wanted: WantedLock): Promise<void> {
+  await writeJson(PATHS.wanted, wanted);
 }
 
 export function envPath(env: Pick<InstalledEnv, "dir">, ...rest: string[]): string {
@@ -97,11 +113,17 @@ export async function removeEnv(env: Pick<InstalledEnv, "dir">): Promise<void> {
   await rm(envPath(env), { recursive: true, force: true });
 }
 
-/** Delete every environment that is neither in use nor the one to go back to. */
+/** The names {@link pruneEnvs} may clear away: a lock's id, then when it was built. */
+const ENV_NAME = /^[0-9a-f]{12}-[0-9a-z]+$/;
+
+/**
+ * Delete every environment that is neither in use nor the one to go back to.
+ * Anything else in the folder belongs to somebody else.
+ */
 export async function pruneEnvs(state: EnvState): Promise<void> {
   const keep = new Set([state.current?.dir, state.previous?.dir]);
   for (const dir of await readdir(PATHS.envs).catch(() => [])) {
-    if (keep.has(dir)) continue;
+    if (keep.has(dir) || !ENV_NAME.test(dir)) continue;
     await removeEnv({ dir }).catch((err: unknown) => {
       console.error(
         `[environment] could not delete ${dir}:`,

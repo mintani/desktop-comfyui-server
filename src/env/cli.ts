@@ -4,8 +4,9 @@
  */
 
 import { rm, writeFile } from "node:fs/promises";
+import { publicReason } from "../redact";
 import { loadSettings } from "../settings";
-import { findDrift, installedLock } from "./build";
+import { findDrift, installedLock, readUsableState } from "./build";
 import { createLock } from "./lock";
 import { installLock, loadLock, openEnvironment, rollBack, targetFor } from "./manager";
 import { lockId, parseDefinition } from "./schema";
@@ -52,11 +53,11 @@ async function run([command, first, second]: string[]): Promise<number> {
         ...settings,
         environment: { ...settings.environment, mode: "managed" },
       });
-      await writeWantedLock(lock);
+      await writeWantedLock({ source: "person", lock });
       return 0;
     }
     case "status": {
-      const { current, previous, rejected } = await readEnvState();
+      const { current, previous, rejected } = await readUsableState();
       if (!current) {
         console.log("nothing is installed");
         return 1;
@@ -102,7 +103,7 @@ export async function runEnvCommand(args: string[]): Promise<number> {
   try {
     return await run(args);
   } catch (err) {
-    console.error(err instanceof Error ? err.message : err);
+    console.error(publicReason(err));
     return 1;
   } finally {
     await releaseOwnership();
