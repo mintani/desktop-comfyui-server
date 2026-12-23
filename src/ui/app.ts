@@ -104,6 +104,7 @@ type EnvironmentView = {
       received: number;
       reason?: string;
     }[];
+    unread: string[];
   };
 };
 
@@ -583,6 +584,10 @@ function renderEnvironment(state: State): void {
   }
   if (models.dir) {
     lines.push(`<p class="meta">${t("env.modelsIn", { dir: esc(models.dir) })}</p>`);
+  }
+  if (models.unread.length > 0) {
+    const names = models.unread.join(", ");
+    lines.push(`<p class="error">${t("models.unread", { names: esc(names) })}</p>`);
   }
   if (models.tasks.length > 0) lines.push(modelList(models.tasks));
   renderIfChanged(nodes.envStatus, "environment", lines.join(""));

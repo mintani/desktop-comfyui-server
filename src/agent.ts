@@ -30,6 +30,7 @@ import {
   uploadResult,
 } from "./upstream";
 import {
+  checkModelsAreRead,
   fetchManifest,
   getReadyModels,
   isSyncingModels,
@@ -52,7 +53,7 @@ let upstreams: UpstreamServer[] = [];
 const heartbeats = new Map<string, HeartbeatState>();
 /** What each server last published; `null` when it has nothing or did not answer. */
 const manifests = new Map<string, Manifest | null>();
-/** What each server was last told it must not hand out here. */
+/** What each server was last told this machine can and cannot run. */
 const reportedBlocks = new Map<string, string>();
 /** Why nothing is claimed from a server, so the log says it once. */
 const claimBlocks = new Map<string, string | null>();
@@ -135,6 +136,8 @@ async function uploadInputs(jobId: string, images: SourceImage[]): Promise<strin
 
 async function sendHeartbeats() {
   const { versions: _versions, ...status } = await refreshStatus();
+  await checkModelsAreRead(COMFY_URL);
+  const readyModels = getReadyModels();
 
   await Promise.all(
     upstreams.map(async (server) => {
@@ -146,7 +149,7 @@ async function sendHeartbeats() {
         ...status,
         // Which preset models this host holds, verified. The server assigns
         // preset jobs only to hosts whose set covers the preset.
-        readyModels: getReadyModels(),
+        readyModels,
         environment,
         currentJob:
           inFlight && serverKey(inFlight.server) === serverKey(server) ? inFlight.jobId : null,
@@ -156,7 +159,10 @@ async function sendHeartbeats() {
         if (was !== false) pushEvent("upstream-down", { server: server.name });
         return;
       }
-      reportedBlocks.set(serverKey(server), JSON.stringify(environment.blockedPresets));
+      reportedBlocks.set(
+        serverKey(server),
+        JSON.stringify([environment.blockedPresets, readyModels]),
+      );
       heartbeats.set(server.name, { ok: true, at: Date.now(), pendingJobs: ack.pendingJobs });
       if (was === false) pushEvent("upstream-up", { server: server.name });
       const backlog =
@@ -179,6 +185,7 @@ async function sendHeartbeats() {
  * an environment this machine is not on.
  */
 async function claimNext(): Promise<{ server: UpstreamServer; job: ClaimedJob } | null> {
+  await checkModelsAreRead(COMFY_URL);
   for (const server of upstreams) {
     const key = serverKey(server);
     const manifest = manifests.get(key);
@@ -193,7 +200,7 @@ async function claimNext(): Promise<{ server: UpstreamServer; job: ClaimedJob } 
 
     // The server decides by what it was told last, so tell it first.
     const { blockedPresets } = await environmentReport(manifest);
-    if (JSON.stringify(blockedPresets) !== (reportedBlocks.get(key) ?? "[]")) {
+    if (JSON.stringify([blockedPresets, getReadyModels()]) !== reportedBlocks.get(key)) {
       await sendHeartbeats();
     }
 

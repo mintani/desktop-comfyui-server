@@ -2,7 +2,13 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import { mkdir, mkdtemp, readFile, readdir, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { getReadyModels, modelTasks, syncModels } from "./models";
+import {
+  checkModelsAreRead,
+  getReadyModels,
+  getUnreadModels,
+  modelTasks,
+  syncModels,
+} from "./models";
 import { loadSettings, saveSettings } from "./settings";
 
 const requests: string[] = [];
@@ -88,4 +94,33 @@ test("a failure is listed with its reason and without the link", async () => {
     },
   ]);
   expect(await stat(join(read, "lost")).catch(() => null)).toBeNull();
+});
+
+test("a file ComfyUI does not list is not reported as ready", async () => {
+  await writeFile(join(read, "seen.safetensors"), "abc");
+  await syncModels("servers", [lora("seen.safetensors", "abc")]);
+  let listed: string[] | null = [];
+  const comfy = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    fetch: () => (listed ? Response.json(listed) : new Response(null, { status: 404 })),
+  });
+  const url = `http://127.0.0.1:${comfy.port}`;
+
+  await checkModelsAreRead(url);
+  expect(getReadyModels()).not.toContain("loras/seen.safetensors");
+  expect(getUnreadModels()).toEqual(["loras/seen.safetensors"]);
+  // Not judged: ComfyUI's lists hold no file of this kind.
+  expect(getReadyModels()).toContain("loras/style");
+
+  listed = ["seen.safetensors"];
+  await checkModelsAreRead(url);
+  expect(getReadyModels()).toContain("loras/seen.safetensors");
+
+  // No such list, or no ComfyUI: as if nobody had asked.
+  listed = null;
+  await checkModelsAreRead(url);
+  await comfy.stop(true);
+  await checkModelsAreRead(url);
+  expect(getReadyModels()).toContain("loras/seen.safetensors");
 });

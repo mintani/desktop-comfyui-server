@@ -62,6 +62,7 @@ const server = Bun.serve({
   port: 0,
   hostname: "127.0.0.1",
   async fetch(req) {
+    if (new URL(req.url).pathname === "/lora") return new Response("lora");
     if (req.headers.get("authorization") !== `Bearer ${SECRET}`) {
       return new Response(null, { status: 401 });
     }
@@ -140,7 +141,11 @@ async function api(path: string, body?: object): Promise<Record<string, unknown>
 
 type State = {
   comfyProcess: { pid: number | null };
-  environment: { step: string | null; report: EnvironmentReport };
+  environment: {
+    step: string | null;
+    report: EnvironmentReport;
+    models: { unread: string[] };
+  };
 };
 const appState = async () => (await api("state")) as unknown as State;
 
@@ -347,7 +352,19 @@ const scenarios: Record<string, () => Promise<void>> = {
     const dir = join(dataDir, "comfy", "envs", current!.dir);
     const python = join(dir, ".venv", process.platform === "win32" ? "Scripts" : "bin", "python");
 
+    const wrong = join(root, "wrong-models");
+    await mkdir(wrong, { recursive: true });
+    const lora = {
+      dest: "loras",
+      filename: "e2e.safetensors",
+      url: `http://127.0.0.1:${server.port}/lora`,
+      sha256: new Bun.CryptoHasher("sha256").update("lora").digest("hex"),
+      sizeBytes: 4,
+    };
+    manifest.presets.push({ id: "loras", name: "LoRA", models: [lora] });
+
     startApp({
+      COMFY_MODELS_DIR: wrong,
       COMFY_DIR: join(dir, "ComfyUI"),
       COMFY_COMMAND: `"${python}" main.py --cpu --port ${comfyPort}`,
     });
@@ -359,6 +376,10 @@ const scenarios: Record<string, () => Promise<void>> = {
       return (
         why.join() === "h3:missing-nodes,new:comfyui-version,cuda:cuda-version,env:environment"
       );
+    });
+    await until("a LoRA in a folder ComfyUI does not read is held back", async () => {
+      const { models } = (await appState()).environment;
+      return models.unread.includes("loras/e2e.safetensors") && beat!.readyModels.length === 0;
     });
     send("needs-h3", videoFromNothing);
     await until("a job sent anyway fails with the reason", () =>

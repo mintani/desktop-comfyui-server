@@ -536,7 +536,8 @@ queue.
 A server that wants jobs to run against particular model files can publish
 them. The host downloads what it lacks into ComfyUI's `models/<dest>/<filename>`,
 verifies the SHA-256, and from then on lists that model in every heartbeat's
-`readyModels` as `"<dest>/<filename>"`. A server can use that list to hand a
+`readyModels` as `"<dest>/<filename>"`, unless
+the running ComfyUI answers `/models/<dest>` without it. A server can use that list to hand a
 preset only to hosts that hold its models.
 
 ```jsonc
@@ -707,7 +708,8 @@ JSON unless noted. Anything not listed is `404`.
     name: string | null; lockedAt: string | null; canRollBack: boolean; dir: string;
     models: { dir: string; known: string[];
               tasks: { key: string; state: "waiting" | "checking" | "downloading" | "failed";
-                       bytes: number; received: number; reason?: string }[] };   // not in place yet
+                       bytes: number; received: number; reason?: string }[];     // not in place yet
+              unread: string[] };            // here, but ComfyUI reads another folder
   };
   workflows: WorkflowSummary[];
   workflowDir: string;

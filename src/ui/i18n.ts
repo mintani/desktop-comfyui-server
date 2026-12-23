@@ -334,6 +334,10 @@ const STRINGS = {
     en: "Models not in place yet: {files}, {size} to go",
     ja: "まだ揃っていないモデル: {files} 個、残り {size}",
   },
+  "models.unread": {
+    en: "ComfyUI does not read this folder, so these cannot be used: {names}. Check the directory and the models folder.",
+    ja: "ComfyUI がこのフォルダを読んでいないため、使えません: {names}。ComfyUI のディレクトリとモデルのフォルダを確かめてください。",
+  },
   "models.waiting": { en: "waiting", ja: "順番待ち" },
   "models.checking": { en: "checking", ja: "確認中" },
   "models.downloading": { en: "downloading {percent}%", ja: "取得中 {percent}%" },

@@ -13,7 +13,7 @@ import { knownModelsDirs, modelsDirFor } from "../comfy-dirs";
 import { comfyGaveUp, isComfyOurs, startComfy, stopComfy } from "../comfy-process";
 import { COMFY_ACCELERATOR, COMFY_AUTOSTART, COMFY_URL, MODEL_SYNC_INTERVAL_MS } from "../config";
 import { pushEvent } from "../events";
-import { modelTasks, syncModels } from "../models";
+import { getUnreadModels, modelTasks, syncModels } from "../models";
 import { forgetObjectInfo, missingNodes } from "../object-info";
 import { loadSettings } from "../settings";
 import { latestStatus, refreshStatus } from "../status";
@@ -516,6 +516,7 @@ export async function environmentSnapshot() {
       dir: modelsDirFor(settings),
       known: knownModelsDirs(settings),
       tasks: modelTasks(),
+      unread: getUnreadModels(),
     },
   };
 }

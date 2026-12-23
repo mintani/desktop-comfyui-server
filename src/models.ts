@@ -234,7 +234,51 @@ const ready = new Map<string, string>();
 let readyDir = "";
 
 export function getReadyModels(): string[] {
-  return [...ready.keys()].sort();
+  return [...ready.keys()].filter((key) => !unread.has(key)).sort();
+}
+
+/** Held and verified, but in a folder the running ComfyUI does not look in. */
+const unread = new Set<string>();
+
+export function getUnreadModels(): string[] {
+  return [...unread].sort();
+}
+
+/** What ComfyUI lists in every folder. A file of another kind is not judged by it. */
+const LISTED = /\.(safetensors|sft|ckpt|pt|pt2|pth|bin|pkl)$/i;
+/** Folders ComfyUI lists under a newer name. */
+const RENAMED: Record<string, string> = { unet: "diffusion_models", clip: "text_encoders" };
+
+/**
+ * Ask ComfyUI whether it sees the models held here. Its loaders accept only what
+ * is in these lists, so a file missing from one fails every job that uses it. A
+ * folder ComfyUI has no list for, or cannot answer about now, stays as it was.
+ */
+export async function checkModelsAreRead(comfyUrl: string): Promise<void> {
+  const byFolder = Map.groupBy(
+    [...ready.keys()].filter((key) => LISTED.test(key)),
+    (key) => key.slice(0, key.indexOf("/")),
+  );
+  await Promise.all(
+    [...byFolder].map(async ([dest, keys]) => {
+      const folder = encodeURIComponent(RENAMED[dest] ?? dest);
+      const listed = await fetch(`${comfyUrl}/models/${folder}`, {
+        signal: AbortSignal.timeout(5000),
+      })
+        .then((res) => (res.ok ? res.json() : null))
+        .catch(() => null);
+      if (!Array.isArray(listed)) return;
+
+      const names = new Set<unknown>(listed);
+      for (const key of keys) {
+        if (names.has(key.slice(dest.length + 1))) unread.delete(key);
+        else if (!unread.has(key)) {
+          unread.add(key);
+          console.warn(`[models] ComfyUI does not list ${key}, it reads another models folder`);
+        }
+      }
+    }),
+  );
 }
 
 const wantedBy: Record<"environment" | "servers", ManifestModel[]> = {
@@ -432,6 +476,7 @@ async function syncNow(): Promise<void> {
   }
   if (dir !== readyDir) {
     ready.clear();
+    unread.clear();
     readyDir = dir;
   }
   // On a key collision with a different hash the first one wins — one path can
