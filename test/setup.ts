@@ -4,3 +4,7 @@ import { join } from "node:path";
 
 // Read once, when the first module is imported. Keeps tests out of the checkout.
 process.env.DATA_DIR = mkdtempSync(join(tmpdir(), "comfy-test-"));
+
+const probe = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response() });
+process.env.COMFY_URL = `http://127.0.0.1:${probe.port}`;
+await probe.stop(true);
