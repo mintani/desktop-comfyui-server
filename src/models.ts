@@ -1,7 +1,8 @@
-import { copyFile, link, mkdir, rename, rm, stat } from "node:fs/promises";
+import { copyFile, link, lstat, mkdir, rename, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { knownModelsDirs, modelsDirFor } from "./comfy-dirs";
-import { lockId, parseLock } from "./env/schema";
+import { MODEL_STALL_MS } from "./config";
+import { isPortableName, lockId, parseLock } from "./env/schema";
 import { pushEvent } from "./events";
 import { formatBytes } from "./outputs";
 import { loadSettings } from "./settings";
@@ -68,7 +69,7 @@ function keyOf(model: ManifestModel): string {
 // The server validates too, but this side writes to the filesystem, so it
 // guards itself: names with separators or dots-only could point outside models/.
 function isSafeName(value: string): boolean {
-  return value.length > 0 && !/[/\\]/.test(value) && value !== ".." && value !== ".";
+  return isPortableName(value);
 }
 
 /**
@@ -188,13 +189,25 @@ export async function fetchManifest(server: UpstreamServer): Promise<Manifest | 
 // The ledger keeps mtime as well as the hash: a file replaced in place with the
 // same size still moves its mtime, so tampering or partial writes get caught
 // without re-hashing everything at every boot.
-type VerifiedEntry = { sha256: string; mtimeMs: number };
+type VerifiedEntry = {
+  sha256: string;
+  mtimeMs: number;
+  /**
+   * The size of a file this app downloaded. Without it the file is the user's,
+   * or was noted by a version of the app that did not tell the two apart.
+   */
+  downloadedSize?: number;
+};
 type VerifiedState = Record<string, VerifiedEntry>;
 
 function isVerifiedEntry(value: unknown): value is VerifiedEntry {
   if (typeof value !== "object" || value === null) return false;
   const entry = value as Record<string, unknown>;
-  return typeof entry.sha256 === "string" && typeof entry.mtimeMs === "number";
+  return (
+    typeof entry.sha256 === "string" &&
+    typeof entry.mtimeMs === "number" &&
+    ["undefined", "number"].includes(typeof entry.downloadedSize)
+  );
 }
 
 async function loadState(dir: string): Promise<VerifiedState> {
@@ -286,38 +299,49 @@ const wantedBy: Record<"environment" | "servers", ManifestModel[]> = {
   servers: [],
 };
 let syncing = Promise.resolve();
+/** The run that has not begun yet, if there is one. */
+let queued: Promise<void> | null = null;
 let waiting = 0;
 let warnedNoDir = false;
 
 /**
- * The manifest says how big the file is, and the download is held to that: a
- * server that keeps sending past it is not sending the model, and would fill
- * the disk before the hash check ever ran.
+ * Fetch a model into `into` and check it. The manifest says how big the file is,
+ * and the download is held to that: a server that keeps sending past it is not
+ * sending the model, and would fill the disk before the hash check ever ran.
+ *
+ * There is no limit on the whole, which a large file on a slow line would hit
+ * however well it is going, but on how long nothing may arrive.
  */
 async function downloadModel(
   model: ManifestModel,
-  target: string,
+  into: string,
   onProgress: (received: number) => void,
 ): Promise<void> {
-  const tmp = `${target}.part`;
-  const res = await fetch(model.url, {
-    signal: AbortSignal.timeout(30 * 60_000),
-    redirect: "follow",
-  });
-  if (!res.ok || !res.body) throw new Error(`download failed: HTTP ${res.status}`);
+  const silence = new AbortController();
+  const giveUp = () =>
+    silence.abort(new Error(`nothing arrived for ${Math.round(MODEL_STALL_MS / 1000)} s`));
+  let timer = setTimeout(giveUp, MODEL_STALL_MS);
 
-  const declared = Number(res.headers.get("content-length"));
-  if (Number.isFinite(declared) && declared > 0 && declared !== model.sizeBytes) {
-    throw new Error(`size mismatch: server says ${declared} bytes, manifest ${model.sizeBytes}`);
-  }
-
-  // Hash while downloading; writing tens of gigabytes and then reading them
-  // back to hash would double the disk traffic.
-  const hasher = new Bun.CryptoHasher("sha256");
-  const writer = Bun.file(tmp).writer();
-  let written = 0;
+  // Whatever an earlier run left could be longer, or a link to another file.
+  await rm(into, { force: true });
+  let writer: Bun.FileSink | null = null;
   try {
+    const res = await fetch(model.url, { signal: silence.signal, redirect: "follow" });
+    if (!res.ok || !res.body) throw new Error(`download failed: HTTP ${res.status}`);
+
+    const declared = Number(res.headers.get("content-length"));
+    if (Number.isFinite(declared) && declared > 0 && declared !== model.sizeBytes) {
+      throw new Error(`size mismatch: server says ${declared} bytes, manifest ${model.sizeBytes}`);
+    }
+
+    // Hash while downloading; writing tens of gigabytes and then reading them
+    // back to hash would double the disk traffic.
+    const hasher = new Bun.CryptoHasher("sha256");
+    writer = Bun.file(into).writer();
+    let written = 0;
     for await (const chunk of res.body) {
+      clearTimeout(timer);
+      timer = setTimeout(giveUp, MODEL_STALL_MS);
       written += chunk.byteLength;
       if (written > model.sizeBytes) {
         throw new Error(`more than the ${model.sizeBytes} bytes the manifest promised`);
@@ -326,27 +350,60 @@ async function downloadModel(
       writer.write(chunk);
       onProgress(written);
     }
+    clearTimeout(timer);
     await writer.end();
+    writer = null;
+
+    if (written !== model.sizeBytes) {
+      throw new Error(`download ended at ${written} of ${model.sizeBytes} bytes`);
+    }
+    const digest = hasher.digest("hex");
+    if (digest !== model.sha256) {
+      throw new Error(`sha256 mismatch (got ${digest.slice(0, 12)}…, ${written} bytes)`);
+    }
   } catch (err) {
     try {
-      await writer.end();
+      await writer?.end();
     } catch {
       // Already failing; the partial file is what matters, and it goes next.
     }
-    await rm(tmp, { force: true });
+    await rm(into, { force: true });
+    throw silence.signal.aborted ? silence.signal.reason : err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Unchanged since this app downloaded it, so nobody's work is lost with it. */
+async function isOurDownload(path: string, noted: VerifiedEntry | undefined): Promise<boolean> {
+  const found = await lstat(path);
+  return found.isFile() && found.size === noted?.downloadedSize && found.mtimeMs === noted.mtimeMs;
+}
+
+/**
+ * Put a finished, checked file where the model belongs. This is the only place
+ * an existing model is touched. One this app downloaded is replaced; any other
+ * is the user's, and stays beside the new one under another name.
+ */
+async function putInPlace(
+  finished: string,
+  target: string,
+  noted: VerifiedEntry | undefined,
+): Promise<void> {
+  const taken = (await lstat(target).catch(() => null)) !== null;
+  if (!taken || (await isOurDownload(target, noted))) {
+    await rename(finished, target);
+    return;
+  }
+  const aside = `${target}.replaced-${Date.now()}`;
+  await rename(target, aside);
+  console.warn(`[models] ${target} was not downloaded by this app, kept as ${aside}`);
+  try {
+    await rename(finished, target);
+  } catch (err) {
+    await rename(aside, target);
     throw err;
   }
-  if (written !== model.sizeBytes) {
-    await rm(tmp, { force: true });
-    throw new Error(`download ended at ${written} of ${model.sizeBytes} bytes`);
-  }
-
-  const digest = hasher.digest("hex");
-  if (digest !== model.sha256) {
-    await rm(tmp, { force: true });
-    throw new Error(`sha256 mismatch (got ${digest.slice(0, 12)}…, ${written} bytes)`);
-  }
-  await rename(tmp, target);
 }
 
 /** True while models are being checked or downloaded. */
@@ -428,12 +485,10 @@ async function planTasks(
  * Take a file this machine already has instead of downloading it again. The
  * original stays. A hard link costs no space; on another drive it is a copy.
  */
-async function reuseFile(source: string, model: ManifestModel, target: string): Promise<boolean> {
+async function reuseFile(source: string, model: ManifestModel, into: string): Promise<boolean> {
   if ((await hashFile(source)) !== model.sha256) return false;
-  const tmp = `${target}.part`;
-  await rm(tmp, { force: true });
-  await link(source, tmp).catch(() => copyFile(source, tmp));
-  await rename(tmp, target);
+  await rm(into, { force: true });
+  await link(source, into).catch(() => copyFile(source, into));
   return true;
 }
 
@@ -447,9 +502,16 @@ export function syncModels(
   models: ManifestModel[],
 ): Promise<void> {
   wantedBy[from] = models;
+  // One that has not begun yet will see this too. A download can outlast many
+  // calls, and one run for each would never catch up.
+  if (queued) return queued;
+
   waiting += 1;
-  syncing = syncing
-    .then(syncNow)
+  queued = syncing = syncing
+    .then(() => {
+      queued = null;
+      return syncNow();
+    })
     .catch((err: unknown) => {
       console.error("[models] sync failed:", err instanceof Error ? err.message : err);
     })
@@ -507,54 +569,52 @@ async function syncNow(): Promise<void> {
       await mkdir(destDir, { recursive: true });
 
       const existing = await stat(target).catch(() => null);
-      if (existing) {
-        const noted = state[key];
-        // Size, noted hash and mtime all line up: nothing to re-read.
-        if (
-          existing.size === model.sizeBytes &&
-          noted?.sha256 === model.sha256 &&
-          noted.mtimeMs === existing.mtimeMs
-        ) {
-          ready.set(key, model.sha256);
-          continue;
-        }
-        // Right size but no (or stale) note: hash it once and record it.
-        if (existing.size === model.sizeBytes) {
+      let noted = state[key];
+      if (existing?.size === model.sizeBytes) {
+        if (noted?.mtimeMs !== existing.mtimeMs) {
+          // No note, or an outdated one: hash it once and record it.
           console.log(`[models] verifying ${key} (${existing.size} bytes)`);
           tasks.set(key, task);
-          const digest = await hashFile(target);
-          if (digest === model.sha256) {
-            state[key] = { sha256: digest, mtimeMs: existing.mtimeMs };
-            await saveState(dir, state);
-            ready.set(key, model.sha256);
-            tasks.delete(key);
-            continue;
-          }
-          console.error(`[models] ${key} hash mismatch — re-downloading`);
-        } else {
-          console.error(
-            `[models] ${key} size mismatch (${existing.size} != ${model.sizeBytes}) — re-downloading`,
-          );
+          noted = { sha256: await hashFile(target), mtimeMs: existing.mtimeMs };
+          state[key] = noted;
+          await saveState(dir, state);
         }
-        // A file this app did not put here is the user's: out of the way, not gone.
-        if (noted) await rm(target, { force: true });
-        else await rename(target, `${target}.replaced-${Date.now()}`);
-        delete state[key];
+        if (noted.sha256 === model.sha256) {
+          ready.set(key, model.sha256);
+          tasks.delete(key);
+          continue;
+        }
       }
+      if (existing) console.log(`[models] ${key} is another version, fetching the one wanted`);
 
+      // The model in use stays until the new one is complete and checked. A
+      // finished file is kept when it cannot be put in place, as Windows refuses
+      // while ComfyUI has the old one open.
       tasks.set(key, task);
+      const finished = `${target}.part-done`;
+      let downloadedSize: number | undefined;
       const source = await findElsewhere(model, others);
-      if (source && (await reuseFile(source, model, target))) {
+      if (
+        (await sizeOf(finished)) === model.sizeBytes &&
+        (await hashFile(finished)) === model.sha256
+      ) {
+        console.log(`[models] ${key} was downloaded before`);
+        downloadedSize = model.sizeBytes;
+      } else if (source && (await reuseFile(source, model, finished))) {
         console.log(`[models] ${key} taken from ${source}`);
       } else {
         console.log(`[models] downloading ${key} (${model.sizeBytes} bytes)`);
         task.state = "downloading";
-        await downloadModel(model, target, (received) => {
+        const partial = `${target}.part`;
+        await downloadModel(model, partial, (received) => {
           task.received = received;
         });
+        await rename(partial, finished);
+        downloadedSize = model.sizeBytes;
       }
-      const downloaded = await stat(target);
-      state[key] = { sha256: model.sha256, mtimeMs: downloaded.mtimeMs };
+      await putInPlace(finished, target, noted);
+      const { mtimeMs } = await stat(target);
+      state[key] = { sha256: model.sha256, mtimeMs, downloadedSize };
       await saveState(dir, state);
       ready.set(key, model.sha256);
       console.log(`[models] ${key} ready`);

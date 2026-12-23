@@ -15,13 +15,15 @@ export const SCHEMA_VERSION = 1;
 /** Names Windows gives to devices; a folder cannot be called any of them. */
 const RESERVED = /^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i;
 
+/** A file or folder name that Windows can hold too, in any script. */
+export function isPortableName(value: string): boolean {
+  // oxlint-disable-next-line no-control-regex
+  return value !== "" && !/[/\\:*?"<>|\0-\x1f]|[. ]$/.test(value) && !RESERVED.test(value);
+}
+
 /** One path segment that means the same thing on every file system. */
 export function isSafeSegment(value: string): boolean {
-  return (
-    /^[A-Za-z0-9_][A-Za-z0-9_. -]{0,199}$/.test(value) &&
-    !/[. ]$/.test(value) &&
-    !RESERVED.test(value)
-  );
+  return /^[A-Za-z0-9_][A-Za-z0-9_. -]{0,199}$/.test(value) && isPortableName(value);
 }
 
 const segment = z.string().refine(isSafeSegment, "must be a plain file or folder name");

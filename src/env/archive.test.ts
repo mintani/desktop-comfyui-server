@@ -27,7 +27,7 @@ describe("readTarball", () => {
     expect(new TextDecoder().decode(files.get(long))).toBe("deep");
   });
 
-  test.each(["r/../../evil", "r//etc/passwd", "r/a\\..\\b", "r/C:/evil"])(
+  test.each(["r/../../evil", "r//etc/passwd", "r/a\\..\\b", "r/C:/evil", "r/aux.py", "r/dir./x"])(
     "refuses the path %s",
     (path) => {
       expect(() => readTarball(tarball([{ path, content: "x" }]))).toThrow("unsafe path");

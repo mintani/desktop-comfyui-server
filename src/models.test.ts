@@ -1,9 +1,10 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { mkdir, mkdtemp, readFile, readdir, stat, writeFile } from "node:fs/promises";
+import { link, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   checkModelsAreRead,
+  fetchManifest,
   getReadyModels,
   getUnreadModels,
   modelTasks,
@@ -12,15 +13,34 @@ import {
 import { loadSettings, saveSettings } from "./settings";
 
 const requests: string[] = [];
+
+/** One piece at a time; `null` is silence that never ends. */
+function slowly(pieces: (string | null)[]): Response {
+  return new Response(
+    new ReadableStream({
+      async start(controller) {
+        for (const piece of pieces) {
+          if (piece === null) return;
+          controller.enqueue(new TextEncoder().encode(piece));
+          await Bun.sleep(100);
+        }
+        controller.close();
+      },
+    }),
+  );
+}
 const server = Bun.serve({
   port: 0,
   hostname: "127.0.0.1",
   fetch(req) {
     const { pathname } = new URL(req.url);
     requests.push(pathname);
-    return pathname === "/gone"
-      ? new Response(null, { status: 403 })
-      : new Response("from the net");
+    if (pathname === "/gone") return new Response(null, { status: 403 });
+    if (pathname === "/v2") return new Response("a newer one!");
+    if (pathname === "/stalls") return slowly(["from the ", null]);
+    // Longer than the stall limit as a whole, never silent for that long.
+    if (pathname === "/slow") return slowly([..."from the net"]);
+    return new Response("from the net");
   },
 });
 
@@ -123,4 +143,113 @@ test("a file ComfyUI does not list is not reported as ready", async () => {
   await comfy.stop(true);
   await checkModelsAreRead(url);
   expect(getReadyModels()).toContain("loras/seen.safetensors");
+});
+
+/** Everything in the folder that starts with `name`, by content. */
+async function contents(name: string): Promise<string[]> {
+  const names = (await readdir(read)).filter((entry) => entry.startsWith(name));
+  return Promise.all(names.sort().map((entry) => readFile(join(read, entry), "utf8")));
+}
+
+test("a file this app downloaded is replaced only once the new one is there", async () => {
+  await syncModels("servers", [lora("ours", "from the net")]);
+  const next = lora("ours", "second version", "/gone");
+  await syncModels("servers", [next]);
+  expect(await contents("ours")).toEqual(["from the net"]);
+  expect(getReadyModels()).not.toContain("loras/ours");
+
+  // Back to what is there: nothing has to be fetched again.
+  const sofar = requests.length;
+  await syncModels("servers", [lora("ours", "from the net")]);
+  expect(requests.length).toBe(sofar);
+  expect(getReadyModels()).toContain("loras/ours");
+});
+
+test("a new version of a downloaded file leaves no copies", async () => {
+  await writeFile(join(other, "update"), "version two!");
+  await syncModels("servers", [lora("update", "from the net")]);
+  await rm(join(other, "update"));
+  await writeFile(join(other, "update"), "a second one");
+  await syncModels("servers", [lora("update", "a second one")]);
+  expect(await contents("update")).toEqual(["a second one"]);
+});
+
+test("a failed download leaves the user's file where it was", async () => {
+  await writeFile(join(read, "kept"), "made by hand");
+  await syncModels("servers", [lora("kept", "from the net", "/gone")]);
+  expect(await readdir(read).then((names) => names.filter((n) => n.startsWith("kept")))).toEqual([
+    "kept",
+  ]);
+  expect(await contents("kept")).toEqual(["made by hand"]);
+});
+
+test("a user's file that once matched, or was changed since, is never deleted", async () => {
+  // Put there by hand, and found to be what the server wants.
+  await writeFile(join(read, "matched"), "version one");
+  await syncModels("servers", [lora("matched", "version one")]);
+  await syncModels("servers", [lora("matched", "from the net")]);
+  expect(await contents("matched")).toEqual(["from the net", "version one"]);
+
+  // Downloaded by this app, then replaced by the user.
+  await syncModels("servers", [lora("retrained", "from the net")]);
+  await writeFile(join(read, "retrained"), "only copy of my work");
+  await syncModels("servers", [lora("retrained", "a newer one!", "/v2")]);
+  expect(await contents("retrained")).toEqual(["a newer one!", "only copy of my work"]);
+});
+
+test("a file listed by an older version of the app is not deleted", async () => {
+  await writeFile(join(read, "older"), "version one");
+  const { mtimeMs } = await stat(join(read, "older"));
+  const ledger = join(read, "..", ".preset-models.json");
+  const entries = JSON.parse(await readFile(ledger, "utf8")) as Record<string, unknown>;
+  entries["loras/older"] = { sha256: sha256("version one"), mtimeMs };
+  await writeFile(ledger, JSON.stringify(entries));
+
+  await syncModels("servers", [lora("older", "from the net")]);
+  expect(await contents("older")).toEqual(["from the net", "version one"]);
+});
+
+test("a leftover partial file is not written into", async () => {
+  const original = join(other, "original");
+  await writeFile(original, "the user's original, longer");
+  await link(original, join(read, "leftover.part"));
+  await syncModels("servers", [lora("leftover", "from the net")]);
+  expect(await contents("leftover")).toEqual(["from the net"]);
+  expect(await readFile(original, "utf8")).toBe("the user's original, longer");
+});
+
+test("a download is cut when nothing arrives, not for taking long", async () => {
+  await syncModels("servers", [lora("slow", "from the net", "/slow")]);
+  expect(await contents("slow")).toEqual(["from the net"]);
+
+  await syncModels("servers", [lora("stalls", "from the net", "/stalls")]);
+  expect(modelTasks()[0]?.reason).toContain("nothing arrived for");
+  expect(await contents("stalls")).toEqual([]);
+}, 10_000);
+
+test("requests made during a sync become one more, not one each", async () => {
+  requests.length = 0;
+  const wanted = [lora("queued", "from the net", "/gone")];
+  await Promise.all(Array.from({ length: 10 }, () => syncModels("servers", wanted)));
+  expect(requests.length).toBeLessThanOrEqual(2);
+});
+
+test("model names Windows cannot hold are left out of a manifest", async () => {
+  const names = ["nul", "CON.safetensors", "a:b", "what?", "dot.", "fine (fp8) 日本語.safetensors"];
+  const jobs = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    fetch: () =>
+      Response.json({
+        presets: [{ id: "p", name: "P", models: names.map((name) => lora(name, "x")) }],
+      }),
+  });
+  const manifest = await fetchManifest({
+    name: "s",
+    url: `http://127.0.0.1:${jobs.port}`,
+    hostId: "h",
+    secret: "x",
+  });
+  await jobs.stop(true);
+  expect(manifest?.presets[0]?.models.map((model) => model.filename)).toEqual([names.at(-1)!]);
 });

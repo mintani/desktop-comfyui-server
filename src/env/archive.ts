@@ -9,6 +9,7 @@
 
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { isPortableName } from "./schema";
 
 /** Path inside the repository, with `/`, to content. */
 export type SourceFiles = Map<string, Uint8Array>;
@@ -18,12 +19,9 @@ export type FileHashes = Record<string, string>;
 
 const BLOCK = 512;
 
+/** Also refuses `.` and `..`, which end in a dot. */
 function isSafePath(path: string): boolean {
-  return (
-    path.length > 0 &&
-    !/[\\:\0]/.test(path) &&
-    path.split("/").every((part) => part !== "" && part !== "." && part !== "..")
-  );
+  return path.split("/").every(isPortableName);
 }
 
 /** The records of a pax header: `<length> <key>=<value>\n`, repeated. */

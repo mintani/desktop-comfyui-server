@@ -62,6 +62,9 @@ export const UI_HOSTNAME = process.env.UI_HOSTNAME ?? "127.0.0.1";
 export const POLL_INTERVAL_MS = Number(process.env.POLL_INTERVAL_MS ?? "5000");
 export const HEARTBEAT_INTERVAL_MS = Number(process.env.HEARTBEAT_INTERVAL_MS ?? "30000");
 
+/** How long a model download may go without a byte arriving. */
+export const MODEL_STALL_MS = Number(process.env.MODEL_STALL_MS ?? "60000");
+
 /** How often preset models and node definitions are synced with upstreams. */
 export const MODEL_SYNC_INTERVAL_MS = Number(process.env.MODEL_SYNC_INTERVAL_MS ?? "600000");
 
