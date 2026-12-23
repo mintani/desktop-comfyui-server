@@ -31,6 +31,7 @@ All three carry `schemaVersion: 1`. The shapes are defined once, in
   "comfyui": "latest",
   "python": "3.13",
   "targets": ["windows-x64-cu130", "linux-x64-cu130"],
+  "comfyArgs": ["--disable-pinned-memory"],
   "constraints": ["torch==2.14.1"],
   "customNodes": [
     { "repo": "Kosinkadink/ComfyUI-VideoHelperSuite", "ref": "main" }
@@ -40,7 +41,9 @@ All three carry `schemaVersion: 1`. The shapes are defined once, in
     {
       "dest": "loras",
       "filename": "style.safetensors",
-      "url": "https://huggingface.co/owner/repo/resolve/main/style.safetensors"
+      "url": "https://huggingface.co/owner/repo/resolve/main/style.safetensors",
+      "minComfyui": "0.38.0",
+      "minCuda": "13.0"
     }
   ]
 }
@@ -50,6 +53,10 @@ All three carry `schemaVersion: 1`. The shapes are defined once, in
   GitHub shows as the latest release; the default branch when there is none).
 - `targets` are `<os>-<arch>-<accelerator>`. The accelerator is a PyTorch build:
   `cpu`, `cu130`, `rocm7.2`.
+- `comfyArgs` are ComfyUI's start options. Only options about speed, memory and
+  precision are accepted; one that opens a port or reads a path is refused.
+  Options that depend on the machine, such as `--lowvram`, belong on the ComfyUI
+  page or in `COMFY_ARGS` instead.
 - `constraints` keep a version from moving, `packages` add one nothing asks for.
   Each PyTorch index moves at its own pace, so pin `torch` here if every target
   has to have the same version.
@@ -57,7 +64,8 @@ All three carry `schemaVersion: 1`. The shapes are defined once, in
   something a lock cannot hold.
 - `requiredNodes` are node classes that must exist after installing.
 - A model on Hugging Face needs only its URL. Anything else needs `sha256` and
-  `sizeBytes` too.
+  `sizeBytes` too. `minComfyui` and `minCuda` say what it needs to load or to run
+  at a sensible speed; `env lock` refuses a lock that is too old for its models.
 
 ### Lock
 
@@ -68,20 +76,29 @@ All three carry `schemaVersion: 1`. The shapes are defined once, in
   "createdAt": "2026-12-23T09:00:00.000Z",
   "python": "3.13.18",
   "comfyui": { "repo": "Comfy-Org/ComfyUI", "ref": "v0.49.0",
-               "commit": "<40 hex>", "sha256": "<digest of its files>" },
+               "version": "0.49.0", "commit": "<40 hex>", "sha256": "<digest of its files>" },
+  "comfyArgs": ["--disable-pinned-memory"],
   "customNodes": [
     { "name": "ComfyUI-VideoHelperSuite", "repo": "Kosinkadink/ComfyUI-VideoHelperSuite",
       "ref": "main", "commit": "<40 hex>", "sha256": "<digest of its files>" }
   ],
   "targets": {
-    "linux-x64-cu130": [
-      { "name": "torch", "version": "2.14.1+cu130", "url": "https://…whl", "sha256": "…" }
-    ]
+    "linux-x64-cu130": {
+      "cuda": "13.0",             // what PyTorch is built for; null without CUDA
+      "minDriver": 580,           // the oldest NVIDIA driver that runs it
+      "packages": [
+        { "name": "torch", "version": "2.14.1+cu130", "url": "https://…whl", "sha256": "…" }
+      ]
+    }
   },
   "requiredNodes": ["MiniMaxH3ImageToVideo"],
   "models": [ { "dest": "loras", "filename": "…", "url": "…", "sha256": "…", "sizeBytes": 1 } ]
 }
 ```
+
+Each target names its CUDA and driver because the wrong pair rarely fails: it
+runs, many times slower. A machine takes the newest build its driver can run and
+refuses a lock when there is none.
 
 A lock is identified by the SHA-256 of its content, without `name`, `createdAt`
 and `models`. Models are left out on purpose: adding a LoRA must not rebuild
@@ -101,6 +118,8 @@ Sent in every heartbeat as `environment`, and shown on the ComfyUI page.
   "reason": "…",                  // for drift and failed
   "target": "linux-x64-cu130",
   "comfyui": "0.49.0", "python": "3.13.18", "torch": "2.14.1+cu130",
+  "cuda": "13.0", "driver": "580.65.06",
+  "comfyArgs": ["--disable-pinned-memory", "--lowvram"],   // the lock's, then the machine's
   "customNodes": [ { "name": "…", "commit": "…" } ],
   "blockedPresets": [ { "id": "h3", "reason": "missing-nodes", "nodes": ["MiniMaxH3ImageToVideo"] } ]
 }
@@ -112,7 +131,7 @@ Sent in every heartbeat as `environment`, and shown on the ComfyUI page.
 | `waiting` | managed, but no lock has arrived yet |
 | `updating` | the wanted lock is being installed, checked or switched to |
 | `match` | what runs is what is wanted |
-| `drift` | the right lock, but the files or packages were changed since |
+| `drift` | the right lock, but not what it says: changed files or packages, another PyTorch, an old driver, no GPU |
 | `failed` | the wanted lock did not work here; the previous environment keeps running |
 
 ## Installing, updating, going back
@@ -163,19 +182,21 @@ A server adds two optional things to the manifest:
   "environment": { "required": true, "lock": { /* the lock */ } },
   "presets": [
     { "id": "h3", "name": "…", "models": [],
-      "requires": { "environment": true, "nodes": ["MiniMaxH3ImageToVideo"] } }
+      "requires": { "environment": true, "nodes": ["MiniMaxH3ImageToVideo"],
+                    "comfyui": "0.38.0", "cuda": "13.0" } }
   ]
 }
 ```
 
 - `environment.required`: every job from this server needs the environment. A
   machine that does not match claims nothing from it.
-- `presets[].requires`: this preset needs it, or needs these node classes. A
-  machine that lacks them lists the preset in `blockedPresets`, and the server
+- `presets[].requires`: this preset needs it, or needs these node classes, or at
+  least these versions. `minComfyui` and `minCuda` on its models count too. A
+  machine that falls short lists the preset in `blockedPresets`, and the server
   leaves it out of what it hands that machine.
 
-`requires.nodes` also works for machines running their own ComfyUI, which is
-where an outdated install shows up.
+All but `requires.environment` also work for machines running their own ComfyUI,
+which is where an outdated install shows up.
 
 ## Compatibility
 
@@ -204,6 +225,7 @@ harmless. Read a node before putting it in a definition.
 | a repository is changed after review | pinned to a commit, and the unpacked files must match the digest in the lock |
 | a package is replaced | exact wheel URL and SHA-256, `uv --require-hashes`, from PyPI and pytorch.org only |
 | install-time scripts | wheels only, so no `setup.py` runs; a node's `install.py` is never run |
+| start options that open the machine up | an allowlist of options; ComfyUI only listens on `127.0.0.1` |
 | paths that escape (`../`, absolute, links) | names are single path segments, archives with links or outside paths are refused |
 | odd repository names or URLs | GitHub `owner/name` only, never a free-form URL |
 | secrets reaching a node | server secrets and `UI_TOKEN` are taken out of ComfyUI's environment |
