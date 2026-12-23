@@ -44,6 +44,9 @@ jobs:
       - name: Type check
         run: bun run check-types
 
+      - name: Test
+        run: bun test
+
   # The desktop shell is Rust, so nothing above would notice it breaking. This
   # compiles it without building installers, on the platform it ships to.
   app:

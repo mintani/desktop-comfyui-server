@@ -99,6 +99,8 @@ with comments; the ones you are most likely to touch:
 | `WORKFLOW`    | first file found        | workflow used at startup                   |
 | `UI_ENABLED`  | `true`                  | set `false` to run headless                |
 | `DATA_DIR`    | this directory          | where workflows and state are written      |
+| `JOB_TIMEOUT_MS` | 4 hours              | longest one run may take                   |
+| `JOB_STALL_MS` | 30 minutes             | longest a run may go without progress      |
 
 `COMFY_DIR` and the `SERVER_n_*` blocks only seed the settings file. Once you
 save either from the UI the stored value takes over and the variable is ignored.
@@ -130,7 +132,7 @@ standing rule — that deletes files older than a chosen number of days.
 a row in by hand; reorder and disable them here too. The order is the priority.
 
 **Accepting** says when job servers get work out of this machine — a hold for
-the next while, or a daily window.
+the next while, or a daily window. How long one run may take is set here too.
 
 **Runs** is the history: every job claimed from a job server, narrowed by state
 and flipped into a gallery of everything the filtered runs produced. *Interrupt*
@@ -185,6 +187,22 @@ says which of the two is holding it and the status bar says how much is left.
 
 A hold is stored with its end time rather than counted down in memory, so
 restarting the app in the middle of one does not start claiming early.
+
+### How long a run may take
+
+*Time limits*, on the same page, holds two limits, both in minutes:
+
+- **Longest run**, 240 unless changed. It counts from when ComfyUI starts the
+  run. Waiting in ComfyUI's queue is not counted as running, but a run that has
+  waited this long without starting is given up on as well.
+- **Longest without progress**, 30 unless changed. Loading a model or decoding a
+  video reports nothing until it is done, so a short value here cuts off runs
+  that are fine. It is only applied while ComfyUI's progress can be heard.
+
+A run over a limit is stopped in ComfyUI, or taken off its queue, and nothing
+else there is touched. A change applies to the run in flight too. A blank box
+follows `JOB_TIMEOUT_MS` and `JOB_STALL_MS`; when only `JOB_TIMEOUT_MS` is set,
+and to more than 30 minutes, it is the limit without progress as well.
 
 ### The tray
 
@@ -417,7 +435,9 @@ whose slot the workflow lacks is dropped. `seconds` becomes a frame count using
 
 A job runs once on this machine for a server-shipped workflow and up to three
 times for a local one (transient failures are retried here, 10 s apart, before
-the server hears anything). A single run is abandoned after 10 minutes.
+the server hears anything). A run that went over a time limit or was interrupted
+is not retried. A run may take up to four hours unless the host's owner changed
+that — see [How long a run may take](#how-long-a-run-may-take).
 
 ### Result, complete, fail
 
@@ -566,7 +586,7 @@ JSON unless noted. Anything not listed is `404`.
 | POST   | `/api/upstreams`           | `{ upstreams: UpstreamInput[] }`                     | `{ upstreams: PublicUpstream[] }`          | whole list; order is priority; blank `secret` keeps stored   |
 | POST   | `/api/upstreams/test`      | `UpstreamInput`                                      | `{ ok, ms, pendingJobs?, error? }`         | one heartbeat, now                                           |
 | POST   | `/api/link`                | `{ url, code }`                                      | `{ upstreams, hostName, replaced }`        | `url` must start with `http://` or `https://`                |
-| POST   | `/api/settings`            | `{ comfyDir?, comfyCommand?, outputCleanupDays? }`   | `{ settings }`                             | only the fields sent change                                  |
+| POST   | `/api/settings`            | `{ comfyDir?, comfyCommand?, outputCleanupDays?, jobTimeoutMinutes?, jobStallMinutes? }` | `{ settings }` | only the fields sent change; a limit is 1–10080, or `null` for the default |
 | POST   | `/api/comfy/start`         | —                                                    | `{ ok: true }`                             | error when already running or unconfigured                   |
 | POST   | `/api/comfy/stop`          | —                                                    | `{ ok: true }`                             | `500` on failure                                             |
 | POST   | `/api/interrupt`           | —                                                    | `{ ok: true }`                             | forwards to ComfyUI; `502` when it does not answer           |
@@ -604,7 +624,9 @@ JSON unless noted. Anything not listed is `404`.
                  heartbeat: { ok: boolean; at: number; pendingJobs?: number } | null }[];
   };
   upstreams: PublicUpstream[];
-  settings: { comfyDir: string; comfyCommand: string; outputCleanupDays: number };
+  settings: { comfyDir: string; comfyCommand: string; outputCleanupDays: number;
+              jobTimeoutMinutes: number | null; jobStallMinutes: number | null;
+              jobLimitDefaults: { timeoutMinutes: number; stallMinutes: number } };
   outputs: { dir: string; files: number; bytes: number; scannedAt: number } | null;
   mode: "accepting" | "local" | "paused";
   accepting: AcceptState;
@@ -728,6 +750,7 @@ tab; the installers come back as workflow artifacts instead.
 bun run dev           # reload on change
 bun run check         # oxlint + oxfmt
 bun run check-types   # tsc --noEmit
+bun test              # against a stand-in for ComfyUI
 ```
 
 Work starts from an issue and lands on `dev`; `main` holds what has been

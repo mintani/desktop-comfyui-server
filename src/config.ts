@@ -42,8 +42,20 @@ export const HEARTBEAT_INTERVAL_MS = Number(process.env.HEARTBEAT_INTERVAL_MS ??
 /** How often preset models and node definitions are synced with upstreams. */
 export const MODEL_SYNC_INTERVAL_MS = Number(process.env.MODEL_SYNC_INTERVAL_MS ?? "600000");
 
-/** How long a single ComfyUI run may take before it is abandoned. */
-export const JOB_TIMEOUT_MS = Number(process.env.JOB_TIMEOUT_MS ?? "600000");
+/**
+ * How long a single ComfyUI run may take, counted from when ComfyUI starts it.
+ * Long enough for a video: a run that has hung is caught by `JOB_STALL_MS`.
+ */
+export const JOB_TIMEOUT_MS = Number(process.env.JOB_TIMEOUT_MS) || 4 * 60 * 60_000;
+
+/**
+ * How long a run may go without reporting progress. Loading a model or decoding
+ * a video reports nothing until it is over, hence the length. Never shorter than
+ * a `JOB_TIMEOUT_MS` someone set: that is how long they said a run may take.
+ */
+export const JOB_STALL_MS =
+  Number(process.env.JOB_STALL_MS) ||
+  Math.max(30 * 60_000, Number(process.env.JOB_TIMEOUT_MS) || 0);
 
 /**
  * Extra tries an upstream job gets on this machine before its failure is

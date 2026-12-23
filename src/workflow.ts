@@ -1,8 +1,8 @@
 import { readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
-import { collectData, collectOutputs, queuePrompt, runFailure, waitForPrompt } from "./comfy";
-import { COMFY_URL, JOB_TIMEOUT_MS, WORKFLOW_DIR } from "./config";
-import { loadSettings, saveSettings } from "./settings";
+import { collectData, collectOutputs, queuePrompt, waitForPrompt } from "./comfy";
+import { COMFY_URL, WORKFLOW_DIR } from "./config";
+import { loadSettings, runLimits, saveSettings } from "./settings";
 import { applyOverrides, detectSlots, parseApiWorkflow, readNumber } from "./slots";
 import type { ApiWorkflow, Slot, SlotOverrides, WorkflowSlots } from "./slots";
 import type { RunData, RunOutput, RunParams, ServerWorkflow } from "./types";
@@ -279,10 +279,9 @@ async function runPrompt(
   const promptId = await queuePrompt(COMFY_URL, workflow);
   onQueued?.(promptId);
 
-  const entry = await waitForPrompt(COMFY_URL, promptId, JOB_TIMEOUT_MS);
-
-  const failure = runFailure(entry);
-  if (failure) throw new Error(failure);
+  const entry = await waitForPrompt(COMFY_URL, promptId, workflow, async () =>
+    runLimits(await loadSettings()),
+  );
 
   const outputs = collectOutputs(COMFY_URL, entry);
   const data = collectData(entry, workflow);

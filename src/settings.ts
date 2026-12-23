@@ -12,8 +12,9 @@
 
 import { chmod, readFile, writeFile } from "node:fs/promises";
 import { isTimeOfDay } from "./accepting";
-import { STATE_FILE } from "./config";
+import { JOB_STALL_MS, JOB_TIMEOUT_MS, STATE_FILE } from "./config";
 import { normaliseUpstreamUrl } from "./upstream";
+import type { RunLimits } from "./comfy";
 
 export type UpstreamConfig = {
   /** Stable across renames, so the UI can reorder without losing identity. */
@@ -95,6 +96,12 @@ export type Settings = {
    * `outputs.ts`. `0` — the default — means never delete anything.
    */
   outputCleanupDays: number;
+  /**
+   * Limits on one run, in minutes. `null` follows the environment: every save
+   * writes the whole file, so a number here would pin it.
+   */
+  jobTimeoutMinutes: number | null;
+  jobStallMinutes: number | null;
   desktop: DesktopSettings;
 };
 
@@ -107,6 +114,8 @@ const EMPTY: Settings = {
   schedule: EMPTY_SCHEDULE,
   pauseUntil: null,
   outputCleanupDays: 0,
+  jobTimeoutMinutes: null,
+  jobStallMinutes: null,
   desktop: { autostart: false, closeAction: "tray" },
 };
 
@@ -193,6 +202,29 @@ export function normaliseCleanupDays(raw: unknown): number {
     : 0;
 }
 
+const MAX_LIMIT_MINUTES = 7 * 24 * 60;
+
+function isLimitMinutes(value: unknown): value is number {
+  return (
+    typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= MAX_LIMIT_MINUTES
+  );
+}
+
+/** A limit as sent by the UI; `null` goes back to the default. */
+export function parseLimitMinutes(raw: unknown): number | null {
+  if (raw === null || isLimitMinutes(raw)) return raw;
+  throw new Error(`a time limit must be 1 to ${MAX_LIMIT_MINUTES} whole minutes`);
+}
+
+/** The limits in force: what the UI saved, else the environment or default. */
+export function runLimits(settings: Settings): RunLimits {
+  const { jobTimeoutMinutes, jobStallMinutes } = settings;
+  return {
+    totalMs: jobTimeoutMinutes === null ? JOB_TIMEOUT_MS : jobTimeoutMinutes * 60_000,
+    stallMs: jobStallMinutes === null ? JOB_STALL_MS : jobStallMinutes * 60_000,
+  };
+}
+
 function normaliseDesktop(raw: unknown): DesktopSettings {
   const value = (raw ?? {}) as Partial<DesktopSettings>;
   return {
@@ -216,6 +248,8 @@ function normalise(raw: unknown): Settings {
     schedule: normaliseSchedule(value.schedule),
     pauseUntil: typeof value.pauseUntil === "number" ? value.pauseUntil : null,
     outputCleanupDays: normaliseCleanupDays(value.outputCleanupDays),
+    jobTimeoutMinutes: isLimitMinutes(value.jobTimeoutMinutes) ? value.jobTimeoutMinutes : null,
+    jobStallMinutes: isLimitMinutes(value.jobStallMinutes) ? value.jobStallMinutes : null,
     desktop: normaliseDesktop(value.desktop),
   };
 }

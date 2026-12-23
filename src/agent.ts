@@ -1,6 +1,6 @@
 import { Buffer } from "node:buffer";
 import { acceptState } from "./accepting";
-import { uploadImage } from "./comfy";
+import { RunStoppedError, uploadImage } from "./comfy";
 import {
   AUTO_UPDATE,
   COMFY_URL,
@@ -208,7 +208,7 @@ async function processJob(server: UpstreamServer, claimed: ClaimedJob) {
     } catch (err) {
       const reason = message(err);
 
-      if (attempt < tries && running) {
+      if (attempt < tries && running && !(err instanceof RunStoppedError)) {
         console.error(
           `[worker] job ${claimed.jobId} attempt ${attempt}/${tries} failed: ${reason}` +
             ` — retrying in ${Math.round(RETRY_DELAY_MS / 1000)} s`,
@@ -374,8 +374,8 @@ export async function reloadAgent(servers: UpstreamServer[]): Promise<void> {
  * Called after the Servers page saves, so a change takes effect at once.
  *
  * A running loop is handed the new list instead of being restarted. Restarting
- * means waiting for the loop to leave the job it is in, which is up to
- * `JOB_TIMEOUT_MS` of a page that looks hung — and nothing needs the wait:
+ * means waiting for the loop to leave the job it is in, which can be
+ * hours of a page that looks hung — and nothing needs the wait:
  * only starting a second loop alongside the first would double-claim, and
  * swapping a list in place never does that. The job in flight finishes against
  * the server it was claimed from, which it holds a reference to.

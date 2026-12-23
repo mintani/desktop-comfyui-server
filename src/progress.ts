@@ -37,7 +37,19 @@ export type RunProgress = {
   at: number;
 };
 
+/** The last thing ComfyUI said about a run, kept however old it gets. */
+export type RunActivity = {
+  promptId: string;
+  node: string | null;
+  /** Steps of `node`, null until it reports any. */
+  steps: { value: number; max: number } | null;
+  /** When it first said anything, which is when the run started. */
+  since: number;
+  at: number;
+};
+
 let latest: RunProgress | null = null;
+let activity: RunActivity | null = null;
 let socket: WebSocket | null = null;
 let timer: ReturnType<typeof setTimeout> | null = null;
 let watching = false;
@@ -45,6 +57,15 @@ let watching = false;
 export function latestProgress(): RunProgress | null {
   if (latest && Date.now() - latest.at > STALE_MS) latest = null;
   return latest;
+}
+
+export function runActivity(promptId: string): RunActivity | null {
+  return activity?.promptId === promptId ? activity : null;
+}
+
+/** Whether the socket is up. While it is not, silence says nothing about a run. */
+export function isListening(): boolean {
+  return socket?.readyState === WebSocket.OPEN;
 }
 
 type Message = {
@@ -57,6 +78,33 @@ type Message = {
   };
 };
 
+/** Messages ComfyUI only sends while a run is moving. */
+const SIGNS_OF_LIFE = new Set([
+  "execution_start",
+  "execution_cached",
+  "executing",
+  "executed",
+  "progress",
+  "progress_state",
+]);
+
+function noteActivity(type: string, data: NonNullable<Message["data"]>): void {
+  // The message ComfyUI sends on a reconnect names the node but not the prompt.
+  const promptId = data.prompt_id ?? activity?.promptId;
+  if (!promptId || !SIGNS_OF_LIFE.has(type)) return;
+
+  const previous = runActivity(promptId);
+  const node = data.node ?? previous?.node ?? null;
+  const steps =
+    type === "progress" && typeof data.value === "number" && typeof data.max === "number"
+      ? { value: data.value, max: data.max }
+      : node === previous?.node
+        ? previous.steps
+        : null;
+  const now = Date.now();
+  activity = { promptId, node, steps, since: previous?.since ?? now, at: now };
+}
+
 /** Unknown message types are ignored: ComfyUI sends plenty this does not need. */
 function handle(raw: string): void {
   let message: Message;
@@ -66,6 +114,7 @@ function handle(raw: string): void {
     return;
   }
   const data = message.data ?? {};
+  noteActivity(message.type ?? "", data);
 
   switch (message.type) {
     case "progress": {
