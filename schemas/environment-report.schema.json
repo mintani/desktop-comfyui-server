@@ -1,0 +1,122 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "schemaVersion": {
+      "type": "number",
+      "const": 1
+    },
+    "mode": {
+      "type": "string",
+      "enum": [
+        "own",
+        "managed"
+      ]
+    },
+    "state": {
+      "type": "string",
+      "enum": [
+        "unmanaged",
+        "waiting",
+        "updating",
+        "match",
+        "drift",
+        "failed"
+      ]
+    },
+    "wanted": {
+      "anyOf": [
+        {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "current": {
+      "anyOf": [
+        {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "reason": {
+      "type": "string",
+      "maxLength": 500
+    },
+    "target": {
+      "type": "string"
+    },
+    "comfyui": {
+      "type": "string"
+    },
+    "python": {
+      "type": "string"
+    },
+    "torch": {
+      "type": "string"
+    },
+    "customNodes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "commit": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{40}$"
+          }
+        },
+        "required": [
+          "name",
+          "commit"
+        ]
+      }
+    },
+    "blockedPresets": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string",
+            "enum": [
+              "environment",
+              "missing-nodes"
+            ]
+          },
+          "nodes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "id",
+          "reason"
+        ]
+      }
+    }
+  },
+  "required": [
+    "schemaVersion",
+    "mode",
+    "state",
+    "wanted",
+    "current",
+    "customNodes",
+    "blockedPresets"
+  ]
+}

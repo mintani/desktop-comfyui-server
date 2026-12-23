@@ -16,6 +16,7 @@
     "check:ci": "oxlint && oxfmt --check",
     "check-types": "tsc --noEmit",
     "test": "bun test",
+    "schemas": "bun run scripts/build-schemas.ts",
     "prepare": "lefthook install"
   },
   "devDependencies": {
@@ -28,5 +29,7 @@
   "peerDependencies": {
     "typescript": "^6.0.3"
   },
-  "dependencies": {}
+  "dependencies": {
+    "zod": "^4.6.7"
+  }
 }
