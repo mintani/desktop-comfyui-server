@@ -14,16 +14,21 @@ import type { InstalledEnv } from "./store";
 
 const LOG_LINES = 200;
 
-function freePort(): Promise<number> {
-  return new Promise((done, failed) => {
-    const server = createServer();
-    server.once("error", failed);
-    server.listen(0, "127.0.0.1", () => {
-      const address = server.address();
-      const port = typeof address === "object" && address ? address.port : 0;
-      server.close(() => done(port));
+/**
+ * A port nobody listens on, from below the range systems take outgoing
+ * connections from: one of those could claim it before ComfyUI has started.
+ */
+async function freePort(): Promise<number> {
+  for (let tries = 0; tries < 50; tries += 1) {
+    const port = 20_000 + Math.floor(Math.random() * 12_000);
+    const free = await new Promise<boolean>((done) => {
+      const server = createServer();
+      server.once("error", () => done(false));
+      server.listen(port, "127.0.0.1", () => server.close(() => done(true)));
     });
-  });
+    if (free) return port;
+  }
+  throw new Error("no free port to check the environment on");
 }
 
 /** Wait for ComfyUI to answer, or for `gaveUp` to say why it never will. */
@@ -54,6 +59,19 @@ export function failedImports(log: string): string[] {
  * promises are there. Throws with the reason when any of that is not so.
  */
 export async function verifyEnv(env: InstalledEnv, settings: Settings): Promise<void> {
+  for (let tries = 1; ; tries += 1) {
+    try {
+      await tryOnce(env, settings);
+      return;
+    } catch (err) {
+      // Says nothing about the environment, only about the port.
+      const taken = err instanceof Error && /port \d+ is already in use/i.test(err.message);
+      if (!taken || tries === 3) throw err;
+    }
+  }
+}
+
+async function tryOnce(env: InstalledEnv, settings: Settings): Promise<void> {
   const scratch = envPath(env, "check");
   const port = await freePort();
   const url = `http://127.0.0.1:${port}`;
@@ -82,10 +100,14 @@ export async function verifyEnv(env: InstalledEnv, settings: Settings): Promise<
 
   try {
     await waitUntilReady(url, () =>
-      proc.exitCode === null && proc.signalCode === null
-        ? null
-        : `ComfyUI stopped while starting: ${lines.slice(-8).join("\n")}`,
-    );
+      proc.exitCode === null && proc.signalCode === null ? null : "ComfyUI stopped while starting",
+    ).catch(async (err: unknown) => {
+      if (proc.exitCode === null && proc.signalCode === null) throw err;
+      // The reason is in the last lines, which may still be on their way.
+      await reading;
+      const last = lines.filter(Boolean).slice(-4).join("\n");
+      throw new Error(`ComfyUI stopped while starting: ${last}`, { cause: err });
+    });
 
     const failed = failedImports(lines.join("\n"));
     if (failed.length > 0) throw new Error(`custom nodes failed to load: ${failed.join(", ")}`);
