@@ -253,15 +253,20 @@ const scenarios: Record<string, () => Promise<void>> = {
       beat!.environment.blockedPresets.some(({ id, nodes }) => id === "h3" && nodes?.includes(H3)),
     );
 
-    send("during-update", slowPicture());
-    await until("a job is running", () => beat!.currentJob === "during-update");
+    send("during-1", slowPicture());
+    await until("a job is running", () => beat!.currentJob === "during-1");
     const { pid } = (await appState()).comfyProcess;
     manifest.environment = { required: true, lock: next };
+    // Installing may outlast any one job, so there is always another.
+    let sent = 1;
+    let held = "";
     await until("the update waits for the job", async () => {
-      const state = await appState();
-      return state.environment.step === "waiting" && state.comfyProcess.pid === pid;
+      if (queue.length === 0) send(`during-${(sent += 1)}`, slowPicture());
+      const { environment, comfyProcess } = await appState();
+      held = beat!.currentJob ?? "";
+      return environment.step === "waiting" && comfyProcess.pid === pid && held;
     });
-    await until("the job ends well", () => finished.get("during-update")?.startsWith("complete"));
+    await until("the job ends well", () => finished.get(held)?.startsWith("complete"));
     await until("the update is running", on(next, "match"));
     check(
       "only the preset for CUDA is blocked, on a CPU",
@@ -402,6 +407,15 @@ if (!scenario) throw new Error(`choose one of ${Object.keys(scenarios).join(", "
 try {
   await scenario();
   log(`${name}: all good`);
+} catch (err) {
+  const lines = (await Bun.file(join(root, "app.log")).text()).split("\n");
+  console.error(
+    lines
+      .filter((line) => !line.startsWith("[heartbeat]"))
+      .slice(-60)
+      .join("\n"),
+  );
+  throw err;
 } finally {
   await stopApp();
   await server.stop(true);
