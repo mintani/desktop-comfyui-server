@@ -2,7 +2,15 @@ import { MAX_PAUSE_MINUTES, acceptState, isTimeOfDay, pauseUntil } from "../acce
 import { agentSnapshot, applyUpstreamChange } from "../agent";
 import { interrupt, viewUrl } from "../comfy";
 import { comfyProcessState, startComfy, stopComfy } from "../comfy-process";
-import { COMFY_URL, UI_HOSTNAME, UI_PORT, UI_TOKEN, WORKFLOW_DIR } from "../config";
+import {
+  COMFY_URL,
+  JOB_STALL_MS,
+  JOB_TIMEOUT_MS,
+  UI_HOSTNAME,
+  UI_PORT,
+  UI_TOKEN,
+  WORKFLOW_DIR,
+} from "../config";
 import { listEvents } from "../events";
 import { clearFinishedJobs, listJobs, removeJob } from "../jobs";
 import { outputsSnapshot, rescanOutputs, trimOutputs } from "../outputs";
@@ -13,6 +21,7 @@ import {
   loadSettings,
   newUpstreamId,
   normaliseCleanupDays,
+  parseLimitMinutes,
   publicUpstreams,
   saveSettings,
 } from "../settings";
@@ -29,7 +38,7 @@ import { claimLinkCode, normaliseUpstreamUrl, testUpstream } from "../upstream";
 import { checkWorkflow } from "../validate";
 import { authorise, sessionCookie } from "./guard";
 import index from "./index.html";
-import type { AcceptSchedule, RunMode, UpstreamConfig } from "../settings";
+import type { AcceptSchedule, RunMode, Settings, UpstreamConfig } from "../settings";
 
 function message(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
@@ -37,6 +46,21 @@ function message(err: unknown): string {
 
 function fail(err: unknown, status = 400): Response {
   return Response.json({ error: message(err) }, { status });
+}
+
+function publicSettings(settings: Settings) {
+  return {
+    comfyDir: settings.comfyDir,
+    comfyCommand: settings.comfyCommand,
+    outputCleanupDays: settings.outputCleanupDays,
+    jobTimeoutMinutes: settings.jobTimeoutMinutes,
+    jobStallMinutes: settings.jobStallMinutes,
+    /** What a limit left at `null` comes to. */
+    jobLimitDefaults: {
+      timeoutMinutes: Math.round(JOB_TIMEOUT_MS / 60_000),
+      stallMinutes: Math.round(JOB_STALL_MS / 60_000),
+    },
+  };
 }
 
 async function handleState(): Promise<Response> {
@@ -50,11 +74,7 @@ async function handleState(): Promise<Response> {
     activeWorkflow: await activeWorkflowName(),
     agent: agentSnapshot(),
     upstreams: publicUpstreams(settings),
-    settings: {
-      comfyDir: settings.comfyDir,
-      comfyCommand: settings.comfyCommand,
-      outputCleanupDays: settings.outputCleanupDays,
-    },
+    settings: publicSettings(settings),
     outputs: outputsSnapshot(),
     mode: settings.mode,
     accepting: acceptState(settings),
@@ -273,6 +293,8 @@ async function handleSettingsSave(req: Request): Promise<Response> {
       comfyDir?: string;
       comfyCommand?: string;
       outputCleanupDays?: unknown;
+      jobTimeoutMinutes?: unknown;
+      jobStallMinutes?: unknown;
     };
     const saved = await saveSettings({
       ...(body.comfyDir === undefined ? {} : { comfyDir: body.comfyDir.trim() }),
@@ -280,16 +302,16 @@ async function handleSettingsSave(req: Request): Promise<Response> {
       ...(body.outputCleanupDays === undefined
         ? {}
         : { outputCleanupDays: normaliseCleanupDays(body.outputCleanupDays) }),
+      ...(body.jobTimeoutMinutes === undefined
+        ? {}
+        : { jobTimeoutMinutes: parseLimitMinutes(body.jobTimeoutMinutes) }),
+      ...(body.jobStallMinutes === undefined
+        ? {}
+        : { jobStallMinutes: parseLimitMinutes(body.jobStallMinutes) }),
     });
     // A different directory means a different output folder to count.
     if (body.comfyDir !== undefined) void rescanOutputs();
-    return Response.json({
-      settings: {
-        comfyDir: saved.comfyDir,
-        comfyCommand: saved.comfyCommand,
-        outputCleanupDays: saved.outputCleanupDays,
-      },
-    });
+    return Response.json({ settings: publicSettings(saved) });
   } catch (err) {
     return fail(err);
   }

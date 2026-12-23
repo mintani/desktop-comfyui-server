@@ -535,6 +535,23 @@
             <p class="muted" data-i18n="accept.overnight"></p>
             <p class="muted" id="accept-note"></p>
           </section>
+
+          <section class="panel">
+            <div class="panel-head"><h2 data-i18n="limits.title">Time limits</h2></div>
+            <p class="muted" data-i18n="limits.help"></p>
+            <div class="row">
+              <label class="field">
+                <span data-i18n="limits.timeout">Longest run (minutes)</span>
+                <input type="number" id="limits-timeout" min="1" max="10080" />
+              </label>
+              <label class="field">
+                <span data-i18n="limits.stall">Longest without progress (minutes)</span>
+                <input type="number" id="limits-stall" min="1" max="10080" />
+              </label>
+            </div>
+            <p class="muted" data-i18n="limits.stallHelp"></p>
+            <p class="muted" id="limits-note"></p>
+          </section>
         </section>
       </main>
     </div>

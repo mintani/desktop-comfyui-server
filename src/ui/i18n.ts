@@ -103,6 +103,27 @@ const STRINGS = {
     ja: "{from}〜{to} の外なのでジョブは受けません。",
   },
 
+  // How long one run may take -------------------------------------------------
+  "limits.title": { en: "Time limits", ja: "時間の上限" },
+  "limits.help": {
+    en: "A run over either limit is stopped in ComfyUI and reported as failed. Time spent waiting in ComfyUI's queue does not count as running. Leave a box blank for the default.",
+    ja: "どちらかを超えた生成は ComfyUI で止め、失敗として報告します。ComfyUI の順番待ちの時間は、生成の時間に数えません。空欄なら既定値を使います。",
+  },
+  "limits.timeout": { en: "Longest run (minutes)", ja: "生成全体の上限（分）" },
+  "limits.stall": {
+    en: "Longest without progress (minutes)",
+    ja: "進みが止まってよい時間（分）",
+  },
+  "limits.stallHelp": {
+    en: "Loading a model or decoding a video reports no progress until it is done, so keep the limit without progress generous.",
+    ja: "モデルの読み込みや動画のデコードは、終わるまで進みを知らせません。「進みが止まってよい時間」は長めにしてください。",
+  },
+  "limits.invalid": {
+    en: "enter whole minutes from 1 to 10080",
+    ja: "1〜10080 の整数（分）を入力してください",
+  },
+  "limits.saved": { en: "saved", ja: "保存しました" },
+
   // The desktop menu, mirrored by the tray -----------------------------------
   "desktop.title": { en: "Desktop app", ja: "デスクトップアプリ" },
   "desktop.autostart": { en: "Start when the computer starts", ja: "PC 起動時に起動する" },
