@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { lockId, parseDefinition, parseLock } from "../../src/env/schema";
-import { makeLock } from "./fixtures";
+import { lockId, parseDefinition, parseLock } from "./schema";
+import { makeLock } from "../../test/fixtures";
 
 const definition = {
   schemaVersion: 1,

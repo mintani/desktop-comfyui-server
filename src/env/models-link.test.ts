@@ -3,8 +3,8 @@ import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { linkModels } from "../../src/env/build";
-import { envPath, pruneEnvs, removeEnv } from "../../src/env/store";
+import { linkModels } from "./build";
+import { envPath, pruneEnvs, removeEnv } from "./store";
 
 async function makeEnv(dir: string) {
   const env = { dir, lockId: "", target: "" };

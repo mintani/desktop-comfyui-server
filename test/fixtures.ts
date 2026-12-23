@@ -1,4 +1,4 @@
-import type { Lock } from "../../src/env/schema";
+import type { Lock } from "../src/env/schema";
 
 export function makeLock(change: Partial<Lock> = {}): Lock {
   return {

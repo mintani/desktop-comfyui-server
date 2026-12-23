@@ -1,13 +1,13 @@
 import { describe, expect, test } from "bun:test";
-import { packageDrift, toRequirements } from "../../src/env/build";
-import { findRef, parseRefs } from "../../src/env/github";
-import { comfyEnvironment, managedPort } from "../../src/env/launch";
-import { checkModelNeeds, readPylock, readRequirements } from "../../src/env/lock";
-import { chooseTarget } from "../../src/env/target";
-import { failedImports } from "../../src/env/verify";
-import { compareVersions, cudaOf } from "../../src/env/versions";
-import { missingFrom } from "../../src/object-info";
-import { makeLock } from "./fixtures";
+import { packageDrift, toRequirements } from "./build";
+import { findRef, parseRefs } from "./github";
+import { comfyEnvironment, managedPort } from "./launch";
+import { checkModelNeeds, readPylock, readRequirements } from "./lock";
+import { chooseTarget } from "./target";
+import { failedImports } from "./verify";
+import { compareVersions, cudaOf } from "./versions";
+import { missingFrom } from "../object-info";
+import { makeLock } from "../../test/fixtures";
 
 const commit = (digit: string) => digit.repeat(40);
 

@@ -2,14 +2,8 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import {
-  firstChanged,
-  hashFiles,
-  readTarball,
-  treeDigest,
-  writeFiles,
-} from "../../src/env/archive";
-import { paxRecord, tarball } from "./fixtures";
+import { firstChanged, hashFiles, readTarball, treeDigest, writeFiles } from "./archive";
+import { paxRecord, tarball } from "../../test/fixtures";
 
 const made: string[] = [];
 afterEach(async () => {
