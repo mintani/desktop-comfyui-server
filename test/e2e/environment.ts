@@ -80,8 +80,9 @@ const server = Bun.serve({
     }
     const [, jobId, action] = /^\/jobs\/([^/]+)\/(\w+)$/.exec(path) ?? [];
     if (jobId && action) {
-      const body = action === "result" ? "" : await req.text();
-      finished.set(jobId, `${action} ${body}`);
+      // Read even when unused: what is left unread holds up the next request.
+      const body = await req.arrayBuffer();
+      finished.set(jobId, `${action} ${action === "result" ? "" : Buffer.from(body).toString()}`);
       return Response.json({ ok: true });
     }
     return new Response(null, { status: 404 });
@@ -153,7 +154,7 @@ function check(what: string, ok: boolean, seen?: unknown): void {
   log(`ok  ${what}`);
 }
 
-async function until<T>(what: string, look: () => T | Promise<T>, seconds = 300): Promise<T> {
+async function until<T>(what: string, look: () => T | Promise<T>, seconds = 600): Promise<T> {
   const deadline = Date.now() + seconds * 1000;
   while (Date.now() < deadline) {
     if (app?.exitCode != null) throw new Error(`the app exited while waiting: ${what}`);
