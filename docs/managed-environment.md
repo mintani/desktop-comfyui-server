@@ -161,6 +161,9 @@ Sent in every heartbeat as `environment`, and shown on the ComfyUI page.
 4. **Switch.** One atomic write to `state.json`, then ComfyUI restarts on its
    usual port. If it does not come up, the switch is undone.
 
+Someone using ComfyUI's own page is waited for too, before the check and again
+before the switch. An update is dropped when another mode was chosen meanwhile.
+
 A lock that fails is remembered with its reason. Downloads are tried three
 times, a failed check once; then it waits for a different lock or for someone to
 press *Try again*. **Roll back** returns to the environment before, and also
@@ -180,6 +183,10 @@ A machine takes its lock from the first of these that has one:
 1. the file path or URL set on the ComfyUI page (or `COMFY_ENV_LOCK`)
 2. the highest-priority job server that sends one **and** has *Accept its ComfyUI
    environment* ticked
+
+The last lock from a server is kept for when that server is out of reach. Once
+the box is cleared or the server removed, it is not installed any more; what is
+already installed keeps running.
 
 A server adds two optional things to the manifest:
 
@@ -236,6 +243,10 @@ harmless. Read a node before putting it in a definition.
 | odd repository names or URLs | GitHub `owner/name` only, never a free-form URL |
 | secrets reaching a node | server secrets and `UI_TOKEN` are taken out of ComfyUI's environment |
 | secrets in shared files | locks and reports have no field for one; URLs with credentials are refused |
+
+GitHub serves a commit of any fork under the name of the original repository, so
+a lock can name `Comfy-Org/ComfyUI` and a commit that was never part of it.
+Whoever makes the lock is trusted with that, as with the custom nodes.
 
 What is left: a node runs as the same user as the app, so it can read that user's
 files, `.state.json` included. Use a separate user or a container where that

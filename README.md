@@ -581,7 +581,9 @@ In the portable bundle
 that is `ComfyUI/models`, the folder it reads. A file another models folder on
 the machine already has is checked and reused instead of downloaded. A `sha256`
 that changes under the same name replaces the file; one the app did not put
-there is kept beside it as `<name>.replaced-…`. `filename` and
+there is kept beside it as `<name>.replaced-…`. The old file stays in use until
+the new one is complete and checked. A download is given up on when nothing has
+arrived for a minute, however long it takes as a whole. `filename` and
 `dest` must be single path segments; anything with a separator
 or made of dots is rejected. `PUT /object-info` follows the same sync and
 carries ComfyUI's `/object_info` verbatim (several megabytes), only when its
