@@ -55,6 +55,8 @@ const manifest: { presets: object[]; environment?: { required: boolean; lock: Lo
 };
 let queue: { jobId: string; workflow: object }[] = [];
 let claims = 0;
+/** The job handed out last. */
+let claimed = "";
 let beat: Heartbeat | null = null;
 let beatAt = 0;
 const finished = new Map<string, string>();
@@ -77,6 +79,7 @@ const server = Bun.serve({
     if (path === "/jobs/claim") {
       claims += 1;
       const job = queue.shift();
+      if (job) claimed = job.jobId;
       return job
         ? Response.json({ ...job, userId: "e2e", sourceImageBase64: "" })
         : new Response(null, { status: 204 });
@@ -271,14 +274,15 @@ const scenarios: Record<string, () => Promise<void>> = {
     await until("a job is running", () => beat!.currentJob === "during-1");
     const { pid } = (await appState()).comfyProcess;
     manifest.environment = { required: true, lock: next };
-    // Installing may outlast any one job, so there is always another.
+    // Installing may outlast any one job, and may end between two of them: with
+    // the next one always waiting there is no such moment.
     let sent = 1;
     let held = "";
     await until("the update waits for the job", async () => {
-      if (queue.length === 0) send(`during-${(sent += 1)}`, slowPicture());
+      while (queue.length < 2) send(`during-${(sent += 1)}`, slowPicture());
       const { environment, comfyProcess } = await appState();
-      held = beat!.currentJob ?? "";
-      return environment.step === "waiting" && comfyProcess.pid === pid && held;
+      held = claimed;
+      return environment.step === "waiting" && comfyProcess.pid === pid && !finished.has(held);
     });
     await until("the job ends well", () => finished.get(held)?.startsWith("complete"));
     await until("the update is running", on(next, "match"));
