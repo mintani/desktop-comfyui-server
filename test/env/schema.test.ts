@@ -62,8 +62,9 @@ describe("lock", () => {
     "https://files.pythonhosted.org/a.whl --index-url=https://example.com/b.whl",
     "https://files.pythonhosted.org/a\n.whl",
   ])("refuses the package URL %s", (url) => {
-    const [entry] = makeLock().targets["linux-x64-cpu"]!;
-    const lock = makeLock({ targets: { "linux-x64-cpu": [{ ...entry!, url }] } });
+    const target = makeLock().targets["linux-x64-cu130"]!;
+    const packages = [{ ...target.packages[0]!, url }];
+    const lock = makeLock({ targets: { "linux-x64-cu130": { ...target, packages } } });
     expect(() => parseLock(lock)).toThrow("must be a wheel");
   });
 
@@ -82,6 +83,26 @@ describe("lock", () => {
   });
 });
 
+describe("comfyArgs", () => {
+  test("takes options about speed and memory", () => {
+    const comfyArgs = ["--disable-pinned-memory", "--reserve-vram=1.5"];
+    expect(parseDefinition({ ...definition, comfyArgs }).comfyArgs).toEqual(comfyArgs);
+  });
+
+  test.each([
+    "--listen=0.0.0.0",
+    "--enable-cors-header",
+    "--enable-manager",
+    "--extra-model-paths-config=x",
+    "--front-end-root=x",
+    "--lowvram --listen",
+    "--reserve-vram=../x",
+    "main.py",
+  ])("refuses %s", (arg) => {
+    expect(() => parseLock(makeLock({ comfyArgs: [arg] }))).toThrow("speed or memory");
+  });
+});
+
 describe("lockId", () => {
   test("ignores the label, the date, the models and the order of keys", () => {
     const lock = makeLock();
@@ -94,5 +115,6 @@ describe("lockId", () => {
     expect(lockId({ ...lock, python: "3.13.17" })).not.toBe(lockId(lock));
     expect(lockId({ ...lock, customNodes: [] })).not.toBe(lockId(lock));
     expect(lockId({ ...lock, requiredNodes: ["Other"] })).not.toBe(lockId(lock));
+    expect(lockId({ ...lock, comfyArgs: [] })).not.toBe(lockId(lock));
   });
 });

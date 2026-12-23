@@ -43,6 +43,13 @@ type Heartbeat = {
 const manifest: { presets: object[]; environment?: { required: boolean; lock: Lock } } = {
   presets: [
     { id: "h3", name: "H3", models: [], requires: { nodes: [H3] } },
+    {
+      id: "new",
+      name: "A model for newer versions",
+      models: [],
+      requires: { comfyui: "0.38.0" },
+    },
+    { id: "cuda", name: "A model for CUDA 13", models: [], requires: { cuda: "13.0" } },
     { id: "env", name: "Needs the environment", models: [], requires: { environment: true } },
   ],
 };
@@ -213,6 +220,7 @@ async function makeLocks(): Promise<{ old: Lock; next: Lock; broken: Lock }> {
   const next = await define({
     customNodes: [{ repo: "Kosinkadink/ComfyUI-VideoHelperSuite", ref: "main" }],
     requiredNodes: [H3, "VHS_VideoCombine"],
+    comfyArgs: ["--disable-pinned-memory"],
     models: [
       {
         dest: "vae_approx",
@@ -255,7 +263,19 @@ const scenarios: Record<string, () => Promise<void>> = {
     });
     await until("the job ends well", () => finished.get("during-update")?.startsWith("complete"));
     await until("the update is running", on(next, "match"));
-    check("no preset is blocked now", beat!.environment.blockedPresets.length === 0, beat);
+    check(
+      "only the preset for CUDA is blocked, on a CPU",
+      beat!.environment.blockedPresets.map(({ id }) => id).join() === "cuda",
+      beat,
+    );
+    const running = (await appState()).comfyProcess.pid;
+    check(
+      "ComfyUI runs with the options of the lock",
+      beat!.environment.comfyArgs!.includes("--disable-pinned-memory") &&
+        (process.platform !== "linux" ||
+          (await Bun.file(`/proc/${running}/cmdline`).text()).includes("--disable-pinned-memory")),
+      beat,
+    );
     await until("the model of the lock is there", () =>
       beat!.readyModels.includes("vae_approx/taesd_decoder.safetensors"),
     );
@@ -328,9 +348,12 @@ const scenarios: Record<string, () => Promise<void>> = {
     await until("the user's own ComfyUI runs", () => beat?.comfyStatus === "available");
     check("its version is reported", beat!.environment.comfyui === "0.28.0", beat);
     check("nothing is enforced", beat!.environment.state === "unmanaged", beat);
-    await until(`the server is told ${H3} is missing`, () =>
-      beat!.environment.blockedPresets.some(({ id }) => id === "h3"),
-    );
+    await until(`the server is told ${H3} is missing, and what else is too old`, () => {
+      const why = beat!.environment.blockedPresets.map(({ id, reason }) => `${id}:${reason}`);
+      return (
+        why.join() === "h3:missing-nodes,new:comfyui-version,cuda:cuda-version,env:environment"
+      );
+    });
     send("needs-h3", videoFromNothing);
     await until("a job sent anyway fails with the reason", () =>
       finished.get("needs-h3")?.includes(`does not have the nodes ${H3}`),
@@ -342,6 +365,16 @@ const scenarios: Record<string, () => Promise<void>> = {
     const lock = join(root, "old.lock.json");
     await Bun.write(lock, JSON.stringify(old));
     const env = { COMFY_MANAGED: "true", COMFY_ENV_LOCK: lock };
+
+    startApp(env);
+    await until(
+      "the lock is being checked",
+      async () => (await appState()).environment.step === "checking",
+    );
+    await Bun.sleep(1000);
+    await stopApp();
+    const { rejected } = await readEnvState();
+    check("stopping during an install is not held against the lock", rejected === null, rejected);
 
     startApp(env);
     await until("a lock from a file is installed", on(old, "match"));

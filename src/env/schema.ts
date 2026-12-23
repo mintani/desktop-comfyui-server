@@ -47,6 +47,34 @@ const target = z
     'must look like "linux-x64-cu130"',
   );
 
+/** A ComfyUI or CUDA version, compared number by number. */
+const version = z.string().regex(/^\d{1,3}(\.\d{1,3}){1,2}$/, 'must look like "0.38.0"');
+
+/**
+ * ComfyUI options a lock may set: those about speed, memory and precision. An
+ * option that opens a port, reads a path or installs something is not here, and
+ * neither is one added to ComfyUI later until someone has looked at it.
+ */
+const COMFY_OPTIONS = new Set(
+  `async-offload bf16-text-enc bf16-unet bf16-vae cache-classic cache-lru cache-none cache-ram
+  cpu-vae cuda-malloc deterministic disable-async-offload disable-comfy-compiler
+  disable-cuda-graphs disable-cuda-malloc disable-dynamic-vram disable-fast-disk disable-mmap
+  disable-nvml-pressure disable-partner-nodes disable-pinned-memory disable-smart-memory
+  disable-triton-backend disable-xformers dont-upcast-attention enable-dynamic-vram
+  enable-triton-backend fast fast-disk force-channels-last force-fp16 force-fp32
+  force-non-blocking force-upcast-attention fp16-intermediates fp16-text-enc fp16-unet fp16-vae
+  fp32-text-enc fp32-unet fp32-vae fp64-unet fp8_e4m3fn-text-enc fp8_e4m3fn-unet
+  fp8_e5m2-text-enc fp8_e5m2-unet fp8_e8m0fnu-unet gpu-only high-ram highvram lowvram
+  mmap-torch-files novram offline reserve-vram supports-fp8-compute use-ck-attention
+  use-flash-attention use-pytorch-cross-attention use-quad-cross-attention use-sage-attention
+  use-split-cross-attention vram-headroom`.split(/\s+/),
+);
+
+const comfyArg = z.string().refine((value) => {
+  const name = /^--([a-z0-9_-]+)(=[A-Za-z0-9_.]+)?$/.exec(value)?.[1];
+  return name !== undefined && COMFY_OPTIONS.has(name);
+}, 'must be a ComfyUI option about speed or memory, like "--reserve-vram=2"');
+
 /** A requirement by name and version. No URLs, paths, options or `git+`. */
 const requirement = z
   .string()
@@ -90,6 +118,10 @@ const model = z.object({
   url: z.string().refine(isDownloadUrl, "must be an https:// URL without credentials"),
   sha256,
   sizeBytes: z.number().int().positive().max(MAX_MODEL_BYTES),
+  /** The first ComfyUI that can load it. */
+  minComfyui: version.optional(),
+  /** The PyTorch build it needs to run well. */
+  minCuda: version.optional(),
 });
 
 export const definitionSchema = z.strictObject({
@@ -99,6 +131,7 @@ export const definitionSchema = z.strictObject({
   comfyui: ref,
   python: z.string().regex(/^3\.\d{1,2}(\.\d{1,2})?$/, 'must look like "3.13"'),
   targets: z.array(target).min(1).max(20),
+  comfyArgs: z.array(comfyArg).max(50).default([]),
   constraints: z.array(requirement).default([]),
   packages: z.array(requirement).default([]),
   customNodes: z
@@ -128,7 +161,8 @@ export const lockSchema = z.object({
   name: z.string().min(1).max(100),
   createdAt: z.string().max(40),
   python: z.string().regex(/^3\.\d{1,2}\.\d{1,2}$/),
-  comfyui: source.extend({ repo: z.literal("Comfy-Org/ComfyUI") }),
+  comfyui: source.extend({ repo: z.literal("Comfy-Org/ComfyUI"), version }),
+  comfyArgs: z.array(comfyArg).max(50),
   customNodes: z
     .array(source.extend({ name: segment }))
     .max(200)
@@ -136,7 +170,16 @@ export const lockSchema = z.object({
       (nodes) => new Set(nodes.map((node) => node.name.toLowerCase())).size === nodes.length,
       "two custom nodes share a folder name",
     ),
-  targets: z.record(target, z.array(lockedPackage).min(1).max(1000)),
+  targets: z.record(
+    target,
+    z.object({
+      /** The CUDA that PyTorch is built for, `null` for a build without it. */
+      cuda: version.nullable(),
+      /** The oldest NVIDIA driver that runs it, by its first number. */
+      minDriver: z.number().int().positive().nullable(),
+      packages: z.array(lockedPackage).min(1).max(1000),
+    }),
+  ),
   requiredNodes: z.array(nodeClass).max(2000),
   models: z.array(model).max(1000),
 });
@@ -152,8 +195,10 @@ export const ENVIRONMENT_STATES = [
 
 export const blockedPresetSchema = z.object({
   id: z.string(),
-  reason: z.enum(["environment", "missing-nodes"]),
+  reason: z.enum(["environment", "missing-nodes", "comfyui-version", "cuda-version"]),
   nodes: z.array(z.string()).optional(),
+  /** The lowest version that would do. */
+  needed: z.string().optional(),
 });
 
 export const reportSchema = z.object({
@@ -167,6 +212,12 @@ export const reportSchema = z.object({
   comfyui: z.string().optional(),
   python: z.string().optional(),
   torch: z.string().optional(),
+  /** The CUDA of the PyTorch in use. A driver may support a newer one. */
+  cuda: z.string().optional(),
+  /** The NVIDIA driver. */
+  driver: z.string().optional(),
+  /** The options ComfyUI is started with: the lock's, then this machine's own. */
+  comfyArgs: z.array(z.string()).optional(),
   customNodes: z.array(z.object({ name: z.string(), commit })),
   blockedPresets: z.array(blockedPresetSchema),
 });
@@ -179,9 +230,9 @@ export type EnvironmentReport = z.infer<typeof reportSchema>;
 export type BlockedPreset = z.infer<typeof blockedPresetSchema>;
 
 function parse<T>(schema: z.ZodType<T>, what: string, raw: unknown): T {
-  const version = (raw as { schemaVersion?: unknown } | null)?.schemaVersion;
-  if (typeof version === "number" && version > SCHEMA_VERSION) {
-    throw new Error(`this ${what} is schemaVersion ${version}, update the app to use it`);
+  const found = (raw as { schemaVersion?: unknown } | null)?.schemaVersion;
+  if (typeof found === "number" && found > SCHEMA_VERSION) {
+    throw new Error(`this ${what} is schemaVersion ${found}, update the app to use it`);
   }
   const result = schema.safeParse(raw);
   if (result.success) return result.data;

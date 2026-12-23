@@ -65,7 +65,6 @@ if (UI_ENABLED) {
 
 if (settings.environment.mode === "managed") {
   console.log("[boot] ComfyUI is managed by this app");
-  startEnvironment();
 } else if (COMFY_AUTOSTART && settings.mode !== "paused") {
   if ((await refreshStatus()).comfyStatus === "unavailable") {
     await startComfy().catch((err: unknown) => {
@@ -73,6 +72,8 @@ if (settings.environment.mode === "managed") {
     });
   }
 }
+
+startEnvironment();
 
 const upstreams = activeUpstreams(settings);
 if (upstreams.length > 0) {

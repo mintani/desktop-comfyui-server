@@ -86,6 +86,8 @@ type EnvironmentView = {
     comfyui?: string;
     python?: string;
     torch?: string;
+    driver?: string;
+    comfyArgs?: string[];
     customNodes: { name: string; commit: string }[];
   };
   step: "python" | "packages" | "sources" | "waiting" | "checking" | "switching" | null;
@@ -495,11 +497,14 @@ function renderEnvironment(state: State): void {
     ["ComfyUI", report.comfyui],
     ["Python", report.python],
     ["PyTorch", report.torch],
+    ["NVIDIA", report.driver],
   ];
   const tags = versions.flatMap(([label, version]) =>
     version ? [`<span class="tag">${label} ${esc(version)}</span>`] : [],
   );
-  if (report.target) tags.push(`<span class="tag">${esc(report.target)}</span>`);
+  for (const value of [report.target, ...(report.comfyArgs ?? [])]) {
+    if (value) tags.push(`<span class="tag">${esc(value)}</span>`);
+  }
   if (report.customNodes.length > 0) {
     const list = report.customNodes.map((node) => `${node.name} ${node.commit.slice(0, 7)}`);
     tags.push(

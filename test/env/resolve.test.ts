@@ -2,9 +2,10 @@ import { describe, expect, test } from "bun:test";
 import { packageDrift, toRequirements } from "../../src/env/build";
 import { findRef, parseRefs } from "../../src/env/github";
 import { comfyEnvironment, managedPort } from "../../src/env/launch";
-import { readPylock, readRequirements } from "../../src/env/lock";
+import { checkModelNeeds, readPylock, readRequirements } from "../../src/env/lock";
 import { chooseTarget } from "../../src/env/target";
 import { failedImports } from "../../src/env/verify";
+import { compareVersions, cudaOf } from "../../src/env/versions";
 import { missingFrom } from "../../src/object-info";
 import { makeLock } from "./fixtures";
 
@@ -45,7 +46,7 @@ describe("readRequirements", () => {
 
 test("the wheel built for this Python and platform wins", () => {
   const wheel = (tags: string) =>
-    `{ url = "https://files.pythonhosted.org/p-1-${tags}.whl", hashes = { sha256 = "${tags}" } }`;
+    `{ url = "https://files.pythonhosted.org/p-1-${tags}.whl", upload-time = 2026-10-11T01:01:18Z, size = 1, hashes = { sha256 = "${tags}" } }`;
   const pylock = (...tags: string[]) =>
     `[[packages]]\nname = "p"\nversion = "1"\nwheels = [${tags.map(wheel).join(", ")}]\n`;
 
@@ -59,37 +60,65 @@ test("the wheel built for this Python and platform wins", () => {
 });
 
 test("requirements name one file each", () => {
-  const [torch] = makeLock().targets["linux-x64-cpu"]!;
+  const [torch] = makeLock().targets["linux-x64-cu130"]!.packages;
   expect(toRequirements([torch!])).toBe(`torch @ ${torch!.url} --hash=sha256:${torch!.sha256}\n`);
 });
 
 describe("chooseTarget", () => {
+  const build = (cuda: string | null, minDriver: number | null) => ({
+    cuda,
+    minDriver,
+    packages: [],
+  });
   const lock = {
-    targets: Object.fromEntries(
-      ["linux-x64-cpu", "linux-x64-cu126", "linux-x64-cu130", "windows-x64-cpu"].map((name) => [
-        name,
-        [],
-      ]),
-    ),
+    targets: {
+      "linux-x64-cpu": build(null, null),
+      "linux-x64-cu126": build("12.6", 525),
+      "linux-x64-cu130": build("13.0", 580),
+      "windows-x64-cpu": build(null, null),
+    },
   };
 
   test("takes the newest CUDA build the driver runs", () => {
-    expect(chooseTarget(lock, "linux-x64", "", 13.2)).toBe("linux-x64-cu130");
-    expect(chooseTarget(lock, "linux-x64", "", 12.8)).toBe("linux-x64-cu126");
-    expect(chooseTarget(lock, "linux-x64", "", 12.4)).toBe("linux-x64-cu126");
+    expect(chooseTarget(lock, "linux-x64", "", "610.43.02")).toBe("linux-x64-cu130");
+    expect(chooseTarget(lock, "linux-x64", "", "580.65.06")).toBe("linux-x64-cu130");
+    expect(chooseTarget(lock, "linux-x64", "", "576.02")).toBe("linux-x64-cu126");
   });
 
   test("does not fall back to the CPU by itself", () => {
     expect(() => chooseTarget(lock, "linux-x64", "", null)).toThrow("no NVIDIA driver");
-    expect(() => chooseTarget(lock, "linux-x64", "", 11.8)).toThrow("too old");
+    expect(() => chooseTarget(lock, "linux-x64", "", "470.1")).toThrow("needs 525 or newer");
     expect(chooseTarget(lock, "linux-x64", "cpu", null)).toBe("linux-x64-cpu");
     expect(chooseTarget(lock, "windows-x64", "", null)).toBe("windows-x64-cpu");
+  });
+
+  test("refuses a build the driver cannot run, even when asked for", () => {
+    expect(() => chooseTarget(lock, "linux-x64", "cu130", "560.35")).toThrow("needs 580");
+    // Building an image, where there is no driver to look at.
+    expect(chooseTarget(lock, "linux-x64", "cu130", null)).toBe("linux-x64-cu130");
   });
 
   test("says what the lock has instead", () => {
     expect(() => chooseTarget(lock, "linux-x64", "cu132", null)).toThrow("cu130");
     expect(() => chooseTarget(lock, "linux-arm64", "", null)).toThrow("nothing for linux-arm64");
   });
+});
+
+test("versions are compared by number", () => {
+  expect(compareVersions("0.38.0", "0.9.1")).toBeGreaterThan(0);
+  expect(compareVersions("0.38", "0.38.0")).toBe(0);
+  expect(cudaOf("2.14.1+cu130")).toBe("13.0");
+  expect(cudaOf("cu126")).toBe("12.6");
+  expect(cudaOf("2.16.0+cpu")).toBeNull();
+});
+
+test("a lock too old for one of its models is refused", () => {
+  const lock = makeLock();
+  const [model] = lock.models;
+  const needing = (needs: object) => ({ ...lock, models: [{ ...model!, ...needs }] });
+  expect(() => checkModelNeeds(needing({ minComfyui: "0.49.0", minCuda: "13.0" }))).not.toThrow();
+  expect(() => checkModelNeeds(needing({ minComfyui: "0.50.0" }))).toThrow("needs ComfyUI 0.50.0");
+  expect(() => checkModelNeeds(needing({ minCuda: "13.2" }))).toThrow("needs CUDA 13.2");
 });
 
 describe("packageDrift", () => {

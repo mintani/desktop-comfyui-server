@@ -17,6 +17,7 @@ import { loadSettings } from "../settings";
 import { latestStatus, refreshStatus } from "../status";
 import { isPrivateHost, readJson } from "../upstream";
 import { buildEnv, findDrift, installedLock } from "./build";
+import { splitCommand } from "../command";
 import { closeGate, openGate } from "./gate";
 import { managedPort } from "./launch";
 import { SCHEMA_VERSION, lockId, parseLock } from "./schema";
@@ -30,8 +31,9 @@ import {
   writeEnvState,
   writeWantedLock,
 } from "./store";
-import { chooseTarget, driverCuda, hostPlatform } from "./target";
+import { chooseTarget, driverProblem, hostPlatform, readDriver } from "./target";
 import { verifyEnv, waitUntilReady } from "./verify";
+import { compareVersions, cudaOf } from "./versions";
 import type { Manifest } from "../models";
 import type { Settings } from "../settings";
 import type { BlockedPreset, EnvironmentReport, Lock } from "./schema";
@@ -43,6 +45,7 @@ export type EnvStep = "python" | "packages" | "sources" | "waiting" | "checking"
 const MAX_ATTEMPTS = 3;
 const LOCK_LIMIT = 8 * 1024 * 1024;
 const REASON_LIMIT = 500;
+const BUSY = "the environment is being updated already";
 
 type Offer = { server: string; lock: Lock | null; error?: string };
 
@@ -55,9 +58,12 @@ let drift: string | null = null;
 /** Why there is no telling what to run: an unreadable lock, a wrong setting. */
 let problem: string | null = null;
 
-let working = false;
-let again = false;
+let lane = Promise.resolve();
+let syncQueued = false;
+/** The installed NVIDIA driver, as of the last look. */
+let driver: string | null = null;
 let timer: ReturnType<typeof setInterval> | null = null;
+let stopping = false;
 
 function message(err: unknown): string {
   return (err instanceof Error ? err.message : String(err)).slice(0, REASON_LIMIT);
@@ -194,16 +200,13 @@ export async function openEnvironment(): Promise<boolean> {
   if (!(await takeOwnership())) return false;
   state = await readEnvState();
   currentLock = state.current ? await installedLock(state.current) : null;
+  // What an install cut short by a power loss or a stop has left behind.
+  await pruneEnvs(state);
   return true;
 }
 
 export async function targetFor(lock: Lock): Promise<string> {
-  return chooseTarget(
-    lock,
-    hostPlatform(),
-    COMFY_ACCELERATOR,
-    COMFY_ACCELERATOR ? null : await driverCuda(),
-  );
+  return chooseTarget(lock, hostPlatform(), COMFY_ACCELERATOR, await readDriver());
 }
 
 async function bringUpToDate(settings: Settings, repair: boolean): Promise<void> {
@@ -232,9 +235,7 @@ async function bringUpToDate(settings: Settings, repair: boolean): Promise<void>
   await writeWantedLock(lock);
   const id = lockId(lock);
   wantedId = id;
-  if (lock.models.length > 0) {
-    void syncModels([{ presets: [{ id: "environment", name: lock.name, models: lock.models }] }]);
-  }
+  if (lock.models.length > 0) void syncModels("environment", lock.models);
 
   await autostart();
   if (state.current?.lockId === id && !repair) {
@@ -251,6 +252,8 @@ async function bringUpToDate(settings: Settings, repair: boolean): Promise<void>
     pushEvent("environment-updated", { name: lock.name });
     await autostart();
   } catch (err) {
+    // Cut short by this process ending, which says nothing about the lock.
+    if (stopping) return;
     const attempts = rejected?.lockId === id ? rejected.attempts + 1 : 1;
     const final = err instanceof CheckFailed;
     const reason = message(err);
@@ -262,82 +265,83 @@ async function bringUpToDate(settings: Settings, repair: boolean): Promise<void>
   }
 }
 
-/**
- * Look at what is wanted and act on it. A call during another one is not lost:
- * the work is looked at once more when the first is done.
- */
-export async function syncEnvironment(options: { repair?: boolean } = {}): Promise<void> {
-  if (working) {
-    again = true;
-    return;
-  }
-  working = true;
-  try {
-    let { repair = false } = options;
-    do {
-      again = false;
-      const settings = await loadSettings();
-      if (settings.environment.mode !== "managed") return;
-      try {
-        await bringUpToDate(settings, repair);
-        problem = null;
-      } catch (err) {
-        if (problem !== message(err)) console.error(`[environment] ${message(err)}`);
-        problem = message(err);
-      }
-      repair = false;
-    } while (again);
-  } finally {
-    working = false;
-  }
+/** Everything that changes the environment runs one after another. */
+function exclusive<T>(work: () => Promise<T>): Promise<T> {
+  const run = lane.then(work);
+  lane = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  return run;
+}
+
+/** Look at what is wanted and act on it. */
+export function syncEnvironment({ repair = false } = {}): Promise<void> {
+  // One that has not begun yet will see whatever has changed by then.
+  if (syncQueued && !repair) return lane;
+  if (!repair) syncQueued = true;
+
+  return exclusive(async () => {
+    if (!repair) syncQueued = false;
+    driver = await readDriver();
+    const settings = await loadSettings();
+    if (settings.environment.mode !== "managed") return;
+    try {
+      await bringUpToDate(settings, repair);
+      problem = null;
+    } catch (err) {
+      if (problem !== message(err)) console.error(`[environment] ${message(err)}`);
+      problem = message(err);
+    }
+  });
 }
 
 /** Forget why a lock was given up on, and try it again. */
-export async function retryEnvironment(): Promise<void> {
-  if (!working && state.rejected) await setState({ ...state, rejected: null });
-  void syncEnvironment();
+export function retryEnvironment(): void {
+  if (step) throw new Error(BUSY);
+  void exclusive(async () => {
+    if (state.rejected) await setState({ ...state, rejected: null });
+  }).then(() => syncEnvironment());
 }
 
 export function repairEnvironment(): void {
-  if (working) throw new Error("the environment is being updated already");
+  if (step) throw new Error(BUSY);
   if (!state.current) throw new Error("nothing is installed yet");
   void syncEnvironment({ repair: true });
 }
 
 /** Go back to the environment before this one, and stay there. */
-export async function rollBack(): Promise<void> {
-  if (working) throw new Error("the environment is being updated already");
-  const { current, previous } = state;
-  if (!current || !previous) throw new Error("there is no environment to go back to");
+export function rollBack(): Promise<void> {
+  if (step) throw new Error(BUSY);
+  if (!state.previous) throw new Error("there is no environment to go back to");
 
-  working = true;
-  try {
-    await betweenJobs(async () => {
-      step = "switching";
-      await switchTo({
-        current: previous,
-        previous: current,
-        // Without this the next look at the lock would undo it. A repaired
-        // environment has the same lock on both sides, so there is nothing to refuse.
-        rejected:
-          previous.lockId === current.lockId
-            ? null
-            : { lockId: current.lockId, reason: "rolled back by hand", attempts: 1, final: true },
+  return exclusive(async () => {
+    const { current, previous } = state;
+    if (!current || !previous) return;
+    try {
+      await betweenJobs(async () => {
+        step = "switching";
+        await switchTo({
+          current: previous,
+          previous: current,
+          // Without this the next look at the lock would undo it. A repaired
+          // environment has the same lock on both sides, so there is nothing to refuse.
+          rejected:
+            previous.lockId === current.lockId
+              ? null
+              : { lockId: current.lockId, reason: "rolled back by hand", attempts: 1, final: true },
+        });
       });
-    });
-    drift = await findDrift(previous);
-  } finally {
-    step = null;
-    working = false;
-  }
-  if (again) void syncEnvironment();
+      drift = await findDrift(previous);
+    } finally {
+      step = null;
+    }
+  });
 }
 
 /** The same without waiting for it: a run in flight can take minutes to end. */
 export function requestRollBack(): void {
-  if (working) throw new Error("the environment is being updated already");
-  if (!state.previous) throw new Error("there is no environment to go back to");
-  void rollBack().catch((err: unknown) => {
+  rollBack().catch((err: unknown) => {
     console.error(`[environment] rolling back failed: ${message(err)}`);
     problem = message(err);
   });
@@ -350,6 +354,7 @@ export function startEnvironment(): void {
 }
 
 export function stopEnvironment(): void {
+  stopping = true;
   if (timer) clearInterval(timer);
   timer = null;
 }
@@ -386,24 +391,66 @@ function currentCondition(managed: boolean): Pick<EnvironmentReport, "state" | "
   if (!isComfyOurs() && latestStatus().comfyStatus !== "unavailable") {
     return { state: "drift", reason: `another ComfyUI is answering on ${COMFY_URL}` };
   }
-  return drift ? { state: "drift", reason: drift } : { state: "match" };
+  const difference = drift ?? runningDifference();
+  return difference ? { state: "drift", reason: difference } : { state: "match" };
+}
+
+/**
+ * How the machine and the ComfyUI running on it differ from the lock, beyond
+ * the files. An old driver, or a PyTorch that found no GPU, still answers and
+ * still produces videos, only many times slower.
+ */
+function runningDifference(): string | null {
+  const locked = state.current && currentLock?.targets[state.current.target];
+  if (!state.current || !currentLock || !locked) return null;
+
+  const old = driverProblem(currentLock, state.current.target, driver);
+  if (old) return old;
+
+  const { comfyStatus, versions, gpu } = latestStatus();
+  if (!isComfyOurs() || comfyStatus === "unavailable") return null;
+  const torch = locked.packages.find(({ name }) => name === "torch")?.version;
+  if (versions.torch && torch && versions.torch !== torch) {
+    return `PyTorch is ${versions.torch}, the lock has ${torch}`;
+  }
+  return locked.cuda && !gpu ? "ComfyUI is running without a GPU" : null;
 }
 
 /** True when this machine runs exactly the given lock. */
 function runs(managed: boolean, id: string | null): boolean {
   if (!managed || !id || state.current?.lockId !== id) return false;
   const condition = currentCondition(managed);
-  // A server that is not the one deciding may still want what is installed.
-  return condition.state === "match" || (condition.state === "failed" && !drift && !problem);
+  if (condition.state === "match") return true;
+  // A lock given up on says nothing about the one in use, and a server that is
+  // not the one deciding may want just that one.
+  return (
+    condition.state === "failed" && !problem && !drift && !runningDifference() && isComfyOurs()
+  );
+}
+
+/** A CPU build falls short of any CUDA. A build for another make of GPU is not compared. */
+function runsCuda(torch: string, min: string): boolean {
+  const cuda = cudaOf(torch);
+  return cuda === null ? !torch.endsWith("+cpu") : compareVersions(cuda, min) >= 0;
 }
 
 /** Presets of one server that this machine cannot run, and why. */
 async function blockedPresets(manifest: Manifest, managed: boolean): Promise<BlockedPreset[]> {
   const blocked: BlockedPreset[] = [];
   for (const { id, needs } of manifest.presets) {
-    if (!needs) continue;
     if (needs.environment && !runs(managed, manifest.environment?.lockId ?? null)) {
       blocked.push({ id, reason: "environment" });
+      continue;
+    }
+    const { comfyui, torch } = latestStatus().versions;
+    const newerComfy = needs.comfyui.find((min) => comfyui && compareVersions(comfyui, min) < 0);
+    if (newerComfy) {
+      blocked.push({ id, reason: "comfyui-version", needed: newerComfy });
+      continue;
+    }
+    const newerCuda = needs.cuda.find((min) => torch && !runsCuda(torch, min));
+    if (newerCuda) {
+      blocked.push({ id, reason: "cuda-version", needed: newerCuda });
       continue;
     }
     if (needs.nodes.length === 0) continue;
@@ -416,9 +463,11 @@ async function blockedPresets(manifest: Manifest, managed: boolean): Promise<Blo
 
 /** The report for one server, or for the page when no manifest is given. */
 export async function environmentReport(manifest?: Manifest | null): Promise<EnvironmentReport> {
-  const managed = (await loadSettings()).environment.mode === "managed";
+  const { mode, args } = (await loadSettings()).environment;
+  const managed = mode === "managed";
   const running = latestStatus().versions;
-  const packages = (managed && state.current && currentLock?.targets[state.current.target]) || [];
+  const locked = managed && state.current ? currentLock?.targets[state.current.target] : undefined;
+  const torch = running.torch ?? locked?.packages.find(({ name }) => name === "torch")?.version;
   return {
     schemaVersion: SCHEMA_VERSION,
     mode: managed ? "managed" : "own",
@@ -426,9 +475,13 @@ export async function environmentReport(manifest?: Manifest | null): Promise<Env
     wanted: managed ? wantedId : null,
     current: managed ? (state.current?.lockId ?? null) : null,
     target: managed ? state.current?.target : undefined,
-    comfyui: running.comfyui ?? (managed ? currentLock?.comfyui.ref : undefined),
+    comfyui: running.comfyui ?? (managed ? currentLock?.comfyui.version : undefined),
     python: running.python ?? (managed ? currentLock?.python : undefined),
-    torch: running.torch ?? packages.find(({ name }) => name === "torch")?.version,
+    torch,
+    cuda: (torch && cudaOf(torch)) ?? undefined,
+    driver: driver ?? undefined,
+    comfyArgs:
+      managed && currentLock ? [...currentLock.comfyArgs, ...splitCommand(args)] : undefined,
     customNodes: managed
       ? (currentLock?.customNodes ?? []).map(({ name, commit }) => ({ name, commit }))
       : [],
@@ -454,7 +507,7 @@ export async function environmentSnapshot() {
     step,
     name: currentLock?.name ?? null,
     lockedAt: currentLock?.createdAt ?? null,
-    canRollBack: state.previous !== null && !working,
+    canRollBack: state.previous !== null && step === null,
     dir: PATHS.root,
   };
 }

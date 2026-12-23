@@ -432,7 +432,10 @@ async function syncWithUpstreams() {
     }),
   );
   const known = servers.flatMap((server) => manifests.get(serverKey(server)) ?? []);
-  if (known.length > 0) await syncModels(known);
+  if (known.length > 0) {
+    const models = known.flatMap(({ presets }) => presets.flatMap((preset) => preset.models));
+    await syncModels("servers", models);
+  }
   await reportObjectInfo(COMFY_URL, servers);
 }
 

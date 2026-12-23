@@ -361,7 +361,7 @@ const STRINGS = {
   "env.step.waiting": { en: "waiting for the running job", ja: "実行中のジョブを待っています" },
   "env.step.checking": { en: "checking that it works", ja: "動くか確かめています" },
   "env.step.switching": { en: "switching", ja: "切り替えています" },
-  "env.nodes": { en: "{count} custom nodes", ja: "カスタムノード {count} 個" },
+  "env.nodes": { en: "custom nodes: {count}", ja: "カスタムノード {count} 個" },
 
   "comfy.start": { en: "Start ComfyUI", ja: "ComfyUI を起動" },
   "comfy.stop": { en: "Stop ComfyUI", ja: "ComfyUI を停止" },

@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { splitCommand } from "../command";
 import { modelsDirFor } from "../comfy-dirs";
 import { COMFY_URL } from "../config";
-import { linkModels, pythonPath } from "./build";
+import { installedLock, linkModels, pythonPath } from "./build";
 import { PATHS, envPath, readEnvState } from "./store";
 import { acceleratorOf } from "./target";
 import type { Settings } from "../settings";
@@ -82,6 +82,7 @@ export async function launchSpec(
         ? ["--database-url", `sqlite:///${database.replaceAll("\\", "/")}`]
         : []),
       ...(acceleratorOf(env.target) === "cpu" ? ["--cpu"] : []),
+      ...(await installedLock(env)).comfyArgs,
       ...splitCommand(settings.environment.args),
     ],
     cwd: envPath(env, "ComfyUI"),

@@ -1,5 +1,6 @@
 /** Which of a lock's targets this machine installs. */
 
+import { compareVersions } from "./versions";
 import type { Lock } from "./schema";
 
 const OS: Partial<Record<NodeJS.Platform, string>> = { linux: "linux", win32: "windows" };
@@ -14,22 +15,29 @@ export function acceleratorOf(target: string): string {
   return target.split("-").slice(2).join("-");
 }
 
-/** `cu130` → 13.0 */
-function cudaVersion(accelerator: string): number | null {
-  const match = /^cu(\d{2})(\d)$/.exec(accelerator);
-  return match ? Number(`${match[1]}.${match[2]}`) : null;
-}
-
-/** The newest CUDA the installed NVIDIA driver can run, or `null` without one. */
-export async function driverCuda(): Promise<number | null> {
+/** The version of the installed NVIDIA driver, or `null` without one. */
+export async function readDriver(): Promise<string | null> {
   try {
-    const proc = Bun.spawn(["nvidia-smi"], { stdout: "pipe", stderr: "ignore", timeout: 15_000 });
+    const proc = Bun.spawn(["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"], {
+      stdout: "pipe",
+      stderr: "ignore",
+      timeout: 15_000,
+    });
     const text = await new Response(proc.stdout).text();
-    const version = /CUDA[^:|]*Version:\s*(\d+\.\d+)/.exec(text)?.[1];
-    return (await proc.exited) === 0 && version ? Number(version) : null;
+    const driver = /^\d+\.\d+(\.\d+)?/.exec(text.trim())?.[0];
+    return (await proc.exited) === 0 && driver ? driver : null;
   } catch {
     return null;
   }
+}
+
+type Targets = Pick<Lock, "targets">;
+
+/** Why the driver cannot run a target, or `null`. No driver is not known here. */
+export function driverProblem(lock: Targets, target: string, driver: string | null): string | null {
+  const minDriver = lock.targets[target]?.minDriver ?? null;
+  if (minDriver === null || driver === null || Number.parseInt(driver) >= minDriver) return null;
+  return `the NVIDIA driver is ${driver}, ${target} needs ${minDriver} or newer`;
 }
 
 /**
@@ -38,10 +46,10 @@ export async function driverCuda(): Promise<number | null> {
  * GPU — a driver that failed to load would turn a two-minute job into hours.
  */
 export function chooseTarget(
-  lock: Pick<Lock, "targets">,
+  lock: Targets,
   platform: string,
   asked: string,
-  cuda: number | null,
+  driver: string | null,
 ): string {
   const available = Object.keys(lock.targets).filter((name) => name.startsWith(`${platform}-`));
   if (available.length === 0) {
@@ -52,29 +60,26 @@ export function chooseTarget(
 
   if (asked) {
     const target = `${platform}-${asked}`;
-    if (available.includes(target)) return target;
-    throw new Error(`the lock has no ${target}, only ${available.join(", ")}`);
+    if (!available.includes(target)) {
+      throw new Error(`the lock has no ${target}, only ${available.join(", ")}`);
+    }
+    const problem = driverProblem(lock, target, driver);
+    if (problem) throw new Error(problem);
+    return target;
   }
 
   const builds = available
-    .flatMap((target) => {
-      const version = cudaVersion(acceleratorOf(target));
-      return version === null ? [] : [{ target, version }];
-    })
-    .sort((a, b) => b.version - a.version);
+    .filter((target) => lock.targets[target]!.cuda !== null)
+    .sort((a, b) => compareVersions(lock.targets[b]!.cuda!, lock.targets[a]!.cuda!));
 
-  if (cuda !== null) {
-    // A driver runs every build of its own CUDA generation, newer minors too.
-    const fits =
-      builds.find(({ version }) => version <= cuda) ??
-      builds.findLast(({ version }) => Math.floor(version) === Math.floor(cuda));
-    if (fits) return fits.target;
+  if (driver !== null) {
+    const fits = builds.find((target) => driverProblem(lock, target, driver) === null);
+    if (fits) return fits;
+    if (builds.length > 0) throw new Error(driverProblem(lock, builds.at(-1)!, driver)!);
   }
 
   if (available.length === 1 && acceleratorOf(available[0]!) === "cpu") return available[0]!;
   throw new Error(
-    cuda === null
-      ? `no NVIDIA driver found; set COMFY_ACCELERATOR to one of ${available.map(acceleratorOf).join(", ")}`
-      : `the NVIDIA driver supports CUDA ${cuda}, too old for ${available.join(", ")}`,
+    `no NVIDIA driver found; set COMFY_ACCELERATOR to one of ${available.map(acceleratorOf).join(", ")}`,
   );
 }

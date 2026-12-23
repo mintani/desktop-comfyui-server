@@ -66,7 +66,7 @@ export async function buildEnv(
 
     onStep("packages");
     const requirements = envPath(env, "requirements.txt");
-    await writeFile(requirements, toRequirements(lock.targets[target]!));
+    await writeFile(requirements, toRequirements(lock.targets[target]!.packages));
     await uv(
       "pip",
       "sync",
@@ -120,6 +120,9 @@ export async function linkModels(env: InstalledEnv, modelsDir: string): Promise<
   const own = join(PATHS.shared, "models");
   if (resolve(modelsDir) === own) {
     await cp(envPath(env, "models-template"), own, { recursive: true, force: false });
+  } else if (process.env.COMFY_MODELS_DIR) {
+    // Set for a container, where the volume starts out empty.
+    await mkdir(modelsDir, { recursive: true });
   } else if (!existsSync(modelsDir)) {
     throw new Error(`no such models folder: ${modelsDir}`);
   }
@@ -176,7 +179,7 @@ export async function findDrift(env: InstalledEnv): Promise<string | null> {
 
   const listed = await uv("pip", "list", "--python", pythonPath(env), "--format", "json");
   return packageDrift(
-    lock.targets[env.target] ?? [],
+    lock.targets[env.target]?.packages ?? [],
     JSON.parse(listed) as { name: string; version: string }[],
   );
 }

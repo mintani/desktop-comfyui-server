@@ -74,7 +74,7 @@ export async function verifyEnv(env: InstalledEnv, settings: Settings): Promise<
     for await (const chunk of stream) {
       const parts = (rest + decoder.decode(chunk, { stream: true })).split(/\r?\n/);
       rest = parts.pop()!;
-      lines.push(...parts);
+      lines.push(...parts.map((part) => Bun.stripANSI(part)));
     }
     if (rest) lines.push(rest);
   };

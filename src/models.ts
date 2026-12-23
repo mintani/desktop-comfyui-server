@@ -30,10 +30,18 @@ export type ManifestModel = {
   sha256: string;
   sizeBytes: number;
   dest: string;
+  minComfyui?: string;
+  minCuda?: string;
 };
 
 /** What a preset needs besides its models. */
-export type PresetNeeds = { environment: boolean; nodes: string[] };
+export type PresetNeeds = {
+  environment: boolean;
+  nodes: string[];
+  /** Lowest versions: what the preset asks for, and each of its models. */
+  comfyui: string[];
+  cuda: string[];
+};
 
 /** The environment a server wants its machines to run. */
 export type OfferedEnvironment = {
@@ -46,7 +54,7 @@ export type OfferedEnvironment = {
 };
 
 export type Manifest = {
-  presets: Array<{ id: string; name: string; models: ManifestModel[]; needs?: PresetNeeds }>;
+  presets: Array<{ id: string; name: string; models: ManifestModel[]; needs: PresetNeeds }>;
   environment?: OfferedEnvironment;
 };
 
@@ -105,14 +113,17 @@ function isManifestModel(value: unknown, server: UpstreamServer): value is Manif
 /** A list of files and one lock; anything past this is neither. */
 const MANIFEST_LIMIT = 4 * 1024 * 1024;
 
-function toNeeds(value: unknown): PresetNeeds | undefined {
-  if (typeof value !== "object" || value === null) return undefined;
-  const { environment, nodes } = value as Record<string, unknown>;
+function toNeeds(value: unknown, models: ManifestModel[]): PresetNeeds {
+  const { environment, nodes, comfyui, cuda } = (value ?? {}) as Record<string, unknown>;
+  const versions = (...given: unknown[]) =>
+    given.filter((one): one is string => typeof one === "string" && /^\d+(\.\d+)*$/.test(one));
   return {
     environment: environment === true,
     nodes: Array.isArray(nodes)
       ? nodes.filter((node): node is string => typeof node === "string")
       : [],
+    comfyui: versions(comfyui, ...models.map((model) => model.minComfyui)),
+    cuda: versions(cuda, ...models.map((model) => model.minCuda)),
   };
 }
 
@@ -156,7 +167,7 @@ export async function fetchManifest(server: UpstreamServer): Promise<Manifest | 
       const models = Array.isArray(p.models)
         ? p.models.filter((model): model is ManifestModel => isManifestModel(model, server))
         : [];
-      return [{ id: p.id, name: p.name, models, needs: toNeeds(p.requires) }];
+      return [{ id: p.id, name: p.name, models, needs: toNeeds(p.requires, models) }];
     });
     return { presets, environment: toOffer(body.environment) };
   } catch (err) {
@@ -215,15 +226,19 @@ async function hashFile(path: string): Promise<string> {
 // Sync
 // ---------------------------------------------------------------------------
 
-/** Keys of models held and verified. The heartbeat sends this as-is. */
-const ready = new Set<string>();
+/** Models held and verified, by key, with their hash. The heartbeat sends the keys. */
+const ready = new Map<string, string>();
 /** The directory `ready` is about. */
 let readyDir = "";
 
 export function getReadyModels(): string[] {
-  return [...ready].sort();
+  return [...ready.keys()].sort();
 }
 
+const wantedBy: Record<"environment" | "servers", ManifestModel[]> = {
+  environment: [],
+  servers: [],
+};
 let syncing = Promise.resolve();
 let waiting = 0;
 let warnedNoDir = false;
@@ -288,11 +303,19 @@ export function isSyncingModels(): boolean {
   return waiting > 0;
 }
 
-/** Runs one after another: two at once could write the same file. */
-export function syncModels(manifests: Manifest[]): Promise<void> {
+/**
+ * Say which models one side wants, and fetch what is missing. Runs one after
+ * another, over everything both sides want: a file they disagree about would
+ * otherwise be replaced back and forth.
+ */
+export function syncModels(
+  from: "environment" | "servers",
+  models: ManifestModel[],
+): Promise<void> {
+  wantedBy[from] = models;
   waiting += 1;
   syncing = syncing
-    .then(() => syncNow(manifests))
+    .then(syncNow)
     .catch((err: unknown) => {
       console.error("[models] sync failed:", err instanceof Error ? err.message : err);
     })
@@ -308,7 +331,7 @@ export function syncModels(manifests: Manifest[]): Promise<void> {
  * parallel downloads only make failures harder to attribute. One failure
  * does not stop the rest.
  */
-async function syncNow(manifests: Manifest[]): Promise<void> {
+async function syncNow(): Promise<void> {
   const dir = modelsDirFor(await loadSettings());
   if (!dir) {
     if (!warnedNoDir) {
@@ -321,28 +344,26 @@ async function syncNow(manifests: Manifest[]): Promise<void> {
     ready.clear();
     readyDir = dir;
   }
-  // Merge manifests from every upstream. On a key collision with a different
-  // hash the first one wins — one path can only hold one file.
+  // On a key collision with a different hash the first one wins — one path can
+  // only hold one file.
   const wanted = new Map<string, ManifestModel>();
-  for (const manifest of manifests) {
-    for (const preset of manifest.presets) {
-      for (const model of preset.models) {
-        const key = keyOf(model);
-        const existing = wanted.get(key);
-        if (existing && existing.sha256 !== model.sha256) {
-          console.error(`[models] conflicting sha256 for ${key} — keeping the first one seen`);
-          continue;
-        }
-        wanted.set(key, model);
-      }
+  for (const model of [...wantedBy.environment, ...wantedBy.servers]) {
+    const key = keyOf(model);
+    const existing = wanted.get(key);
+    if (existing && existing.sha256 !== model.sha256) {
+      console.error(`[models] conflicting sha256 for ${key} — keeping the first one seen`);
+      continue;
     }
+    wanted.set(key, model);
   }
   if (wanted.size === 0) return;
 
   const state = await loadState(dir);
 
   for (const [key, model] of wanted) {
-    if (ready.has(key)) continue;
+    if (ready.get(key) === model.sha256) continue;
+    // A new file under a known name: not there until it has been fetched.
+    ready.delete(key);
     const destDir = join(dir, model.dest);
     const target = join(destDir, model.filename);
     try {
@@ -357,7 +378,7 @@ async function syncNow(manifests: Manifest[]): Promise<void> {
           noted?.sha256 === model.sha256 &&
           noted.mtimeMs === existing.mtimeMs
         ) {
-          ready.add(key);
+          ready.set(key, model.sha256);
           continue;
         }
         // Right size but no (or stale) note: hash it once and record it.
@@ -367,7 +388,7 @@ async function syncNow(manifests: Manifest[]): Promise<void> {
           if (digest === model.sha256) {
             state[key] = { sha256: digest, mtimeMs: existing.mtimeMs };
             await saveState(dir, state);
-            ready.add(key);
+            ready.set(key, model.sha256);
             continue;
           }
           console.error(`[models] ${key} hash mismatch — re-downloading`);
@@ -385,7 +406,7 @@ async function syncNow(manifests: Manifest[]): Promise<void> {
       const downloaded = await stat(target);
       state[key] = { sha256: model.sha256, mtimeMs: downloaded.mtimeMs };
       await saveState(dir, state);
-      ready.add(key);
+      ready.set(key, model.sha256);
       console.log(`[models] ${key} ready`);
     } catch (err) {
       console.error(`[models] ${key} failed:`, err instanceof Error ? err.message : err);

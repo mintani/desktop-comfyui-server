@@ -8,6 +8,7 @@ import { downloadSource, resolveRef } from "./github";
 import { SCHEMA_VERSION, definitionSchema, parseLock } from "./schema";
 import { acceleratorOf } from "./target";
 import { uv } from "./uv";
+import { compareVersions, cudaOf, minDriverFor } from "./versions";
 import type { SourceFiles } from "./archive";
 import type { Definition, Lock, LockedPackage } from "./schema";
 
@@ -61,7 +62,9 @@ function fit(url: string): number {
 
 /** One wheel per package, from the `pylock.toml` uv writes for one platform. */
 export function readPylock(text: string): LockedPackage[] {
-  const { packages = [] } = Bun.TOML.parse(text) as { packages?: PylockPackage[] };
+  // Bun 1.3 cannot read a date in TOML, and these are not needed.
+  const undated = text.replace(/upload-time = [^,\s]+, /g, "");
+  const { packages = [] } = Bun.TOML.parse(undated) as { packages?: PylockPackage[] };
   return packages.map(({ name, version, wheels = [] }) => {
     const [wheel] = wheels.toSorted((a, b) => fit(b.url ?? "") - fit(a.url ?? ""));
     if (!version || !wheel?.url || !wheel.hashes?.sha256) {
@@ -115,7 +118,7 @@ async function resolvePython(wanted: string, targets: string[]): Promise<string>
  */
 async function resolveModel(model: Definition["models"][number]): Promise<Lock["models"][number]> {
   const { dest, filename, sha256, sizeBytes } = model;
-  if (sha256 && sizeBytes) return { dest, filename, url: model.url, sha256, sizeBytes };
+  if (sha256 && sizeBytes) return { ...model, sha256, sizeBytes };
 
   const url = new URL(model.url);
   const path = /^(\/[^/]+\/[^/]+\/resolve\/)([^/]+)(\/.+)$/.exec(url.pathname);
@@ -134,12 +137,34 @@ async function resolveModel(model: Definition["models"][number]): Promise<Lock["
     throw new Error(`Hugging Face did not describe ${dest}/${filename} (HTTP ${res.status})`);
   }
   return {
-    dest,
-    filename,
+    ...model,
     url: `${url.origin}${path[1]}${commit}${path[3]}`,
     sha256: hash,
     sizeBytes: size,
   };
+}
+
+function readComfyVersion(files: SourceFiles): string {
+  const text = new TextDecoder().decode(files.get("comfyui_version.py"));
+  const found = /__version__ = "([\d.]+)"/.exec(text)?.[1];
+  if (!found) throw new Error("this ComfyUI does not say which version it is");
+  return found;
+}
+
+/** Refuse a lock whose own ComfyUI or PyTorch is too old for one of its models. */
+export function checkModelNeeds(lock: Lock): void {
+  for (const { filename, minComfyui, minCuda } of lock.models) {
+    if (minComfyui && compareVersions(lock.comfyui.version, minComfyui) < 0) {
+      throw new Error(
+        `${filename} needs ComfyUI ${minComfyui}, the lock has ${lock.comfyui.version}`,
+      );
+    }
+    for (const [target, { cuda }] of Object.entries(lock.targets)) {
+      if (minCuda && cuda && compareVersions(cuda, minCuda) < 0) {
+        throw new Error(`${filename} needs CUDA ${minCuda}, ${target} has ${cuda}`);
+      }
+    }
+  }
 }
 
 function sourceDigest(files: SourceFiles): string {
@@ -214,13 +239,15 @@ export async function createLock(definition: Definition): Promise<Lock> {
         ).catch((err: unknown) => {
           throw new Error(`${target}: ${err instanceof Error ? err.message : err}`, { cause: err });
         });
-        return [target, readPylock(await Bun.file(output).text())] as const;
+        const cuda = cudaOf(acceleratorOf(target));
+        const packages = readPylock(await Bun.file(output).text());
+        return [target, { cuda, minDriver: cuda && minDriverFor(cuda), packages }] as const;
       }),
     );
 
     // Parsed like any lock from outside, so nothing is written that a machine
     // would refuse to read.
-    return parseLock({
+    const lock = parseLock({
       schemaVersion: SCHEMA_VERSION,
       name: definition.name,
       createdAt: new Date().toISOString(),
@@ -229,8 +256,10 @@ export async function createLock(definition: Definition): Promise<Lock> {
         repo: COMFY_REPO,
         ref: comfyui.ref,
         commit: comfyui.commit,
+        version: readComfyVersion(comfyui.files),
         sha256: sourceDigest(comfyui.files),
       },
+      comfyArgs: definition.comfyArgs,
       customNodes: customNodes.map(({ name, repo, ref, commit, files }) => ({
         name,
         repo,
@@ -242,6 +271,8 @@ export async function createLock(definition: Definition): Promise<Lock> {
       requiredNodes: definition.requiredNodes,
       models,
     });
+    checkModelNeeds(lock);
+    return lock;
   } finally {
     await rm(work, { recursive: true, force: true });
   }

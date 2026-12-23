@@ -66,7 +66,7 @@ let restartTimer: ReturnType<typeof setTimeout> | null = null;
 let fastFails = 0;
 
 function note(line: string): void {
-  for (const part of line.split("\n")) {
+  for (const part of Bun.stripANSI(line).split("\n")) {
     const text = part.trimEnd();
     if (!text) continue;
     log.push(text);

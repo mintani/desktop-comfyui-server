@@ -62,6 +62,18 @@
     "torch": {
       "type": "string"
     },
+    "cuda": {
+      "type": "string"
+    },
+    "driver": {
+      "type": "string"
+    },
+    "comfyArgs": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
     "customNodes": {
       "type": "array",
       "items": {
@@ -93,7 +105,9 @@
             "type": "string",
             "enum": [
               "environment",
-              "missing-nodes"
+              "missing-nodes",
+              "comfyui-version",
+              "cuda-version"
             ]
           },
           "nodes": {
@@ -101,6 +115,9 @@
             "items": {
               "type": "string"
             }
+          },
+          "needed": {
+            "type": "string"
           }
         },
         "required": [

@@ -1058,3 +1058,7 @@ button.ghost.danger:hover:not(:disabled) {
     transform: none;
   }
 }
+
+#env-status:not(:empty) {
+  margin-top: var(--space-2xs);
+}

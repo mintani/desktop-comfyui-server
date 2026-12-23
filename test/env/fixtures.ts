@@ -10,8 +10,10 @@ export function makeLock(change: Partial<Lock> = {}): Lock {
       repo: "Comfy-Org/ComfyUI",
       ref: "v0.49.0",
       commit: "a".repeat(40),
+      version: "0.49.0",
       sha256: "b".repeat(64),
     },
+    comfyArgs: ["--disable-pinned-memory"],
     customNodes: [
       {
         name: "Some-Node",
@@ -22,14 +24,18 @@ export function makeLock(change: Partial<Lock> = {}): Lock {
       },
     ],
     targets: {
-      "linux-x64-cpu": [
-        {
-          name: "torch",
-          version: "2.16.0+cpu",
-          url: "https://download-r2.pytorch.org/whl/cpu/torch-2.16.0%2Bcpu-cp313-cp313-manylinux_2_28_x86_64.whl",
-          sha256: "e".repeat(64),
-        },
-      ],
+      "linux-x64-cu130": {
+        cuda: "13.0",
+        minDriver: 580,
+        packages: [
+          {
+            name: "torch",
+            version: "2.14.1+cu130",
+            url: "https://download-r2.pytorch.org/whl/cu130/torch-2.14.1%2Bcu130-cp313-cp313-manylinux_2_28_x86_64.whl",
+            sha256: "e".repeat(64),
+          },
+        ],
+      },
     },
     requiredNodes: ["MiniMaxH3ImageToVideo"],
     models: [
