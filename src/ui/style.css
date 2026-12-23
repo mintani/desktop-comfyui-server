@@ -637,7 +637,8 @@ button.ghost.square svg {
   color: var(--card-foreground);
 }
 
-.panel[hidden] {
+.panel[hidden],
+.actions[hidden] {
   display: none;
 }
 .panel-head {
