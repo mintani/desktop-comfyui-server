@@ -32,7 +32,8 @@ All three carry `schemaVersion: 1`. The shapes are defined once, in
   "python": "3.13",
   "targets": ["windows-x64-cu130", "linux-x64-cu130"],
   "comfyArgs": ["--disable-pinned-memory"],
-  "constraints": ["torch==2.14.1"],
+  "constraints": ["torch==2.14.1", "torchvision==0.29.1"],
+  "packages": ["torchaudio==2.11.0"],
   "customNodes": [
     { "repo": "Kosinkadink/ComfyUI-VideoHelperSuite", "ref": "main" }
   ],
@@ -96,6 +97,10 @@ All three carry `schemaVersion: 1`. The shapes are defined once, in
 }
 ```
 
+[`examples/comfy-env.json`](../examples/comfy-env.json) is a definition to start
+from. Its PyTorch 2.14.1 for CUDA 13.0 made one MiniMax H3 run on Windows take
+69 to 74 s, where 2.11.0 for CUDA 12.8 took 194 s with everything else the same.
+
 Each target names its CUDA and driver because the wrong pair rarely fails: it
 runs, many times slower. A machine takes the newest build its driver can run and
 refuses a lock when there is none.
@@ -119,6 +124,7 @@ Sent in every heartbeat as `environment`, and shown on the ComfyUI page.
   "target": "linux-x64-cu130",
   "comfyui": "0.49.0", "python": "3.13.18", "torch": "2.14.1+cu130",
   "cuda": "13.0", "driver": "580.65.06",
+  "memory": { "total": 34359738368, "free": 21474836480 },
   "comfyArgs": ["--disable-pinned-memory", "--lowvram"],   // the lock's, then the machine's
   "customNodes": [ { "name": "…", "commit": "…" } ],
   "blockedPresets": [ { "id": "h3", "reason": "missing-nodes", "nodes": ["MiniMaxH3ImageToVideo"] } ]

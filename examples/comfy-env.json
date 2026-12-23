@@ -1,0 +1,11 @@
+{
+  "$schema": "../schemas/environment-definition.schema.json",
+  "schemaVersion": 1,
+  "name": "video",
+  "comfyui": "latest",
+  "python": "3.13",
+  "targets": ["windows-x64-cu130", "linux-x64-cu130"],
+  "constraints": ["torch==2.14.1", "torchvision==0.29.1"],
+  "packages": ["torchaudio==2.11.0"],
+  "requiredNodes": ["MiniMaxH3ImageToVideo"]
+}

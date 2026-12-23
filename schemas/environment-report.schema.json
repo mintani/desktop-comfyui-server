@@ -68,6 +68,25 @@
     "driver": {
       "type": "string"
     },
+    "memory": {
+      "type": "object",
+      "properties": {
+        "total": {
+          "type": "integer",
+          "minimum": -9007199254740991,
+          "maximum": 9007199254740991
+        },
+        "free": {
+          "type": "integer",
+          "minimum": -9007199254740991,
+          "maximum": 9007199254740991
+        }
+      },
+      "required": [
+        "total",
+        "free"
+      ]
+    },
     "comfyArgs": {
       "type": "array",
       "items": {

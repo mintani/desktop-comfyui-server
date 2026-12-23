@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { MAX_PAUSE_MINUTES, acceptState, isTimeOfDay, pauseUntil } from "../accepting";
 import { agentSnapshot, applyUpstreamChange } from "../agent";
 import { interrupt, viewUrl } from "../comfy";
@@ -352,11 +353,16 @@ async function handleEnvironmentSave(req: Request): Promise<Response> {
       }
     }
 
+    const modelsDir = (body.modelsDir ?? current.modelsDir).trim();
+    if (body.modelsDir !== undefined && modelsDir && !existsSync(modelsDir)) {
+      return fail(`no such folder: ${modelsDir}`);
+    }
+
     const saved = await saveSettings({
       environment: {
         mode,
         lockSource: (body.lockSource ?? current.lockSource).trim(),
-        modelsDir: (body.modelsDir ?? current.modelsDir).trim(),
+        modelsDir,
         args: (body.args ?? current.args).trim(),
       },
     });

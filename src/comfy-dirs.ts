@@ -26,7 +26,23 @@ export function modelsDirFor(settings: Settings): string {
       join(PATHS.shared, "models")
     );
   }
-  return settings.comfyDir ? join(settings.comfyDir, "models") : "";
+  if (!settings.comfyDir) return "";
+  const plain = join(settings.comfyDir, "models");
+  // The portable bundle has none here, unless an older version of this app
+  // downloaded into it. Then it stays in use, so nothing is fetched twice.
+  return existsSync(plain) ? plain : (insideComfy(settings.comfyDir, "models") ?? plain);
+}
+
+/** Models folders that are already on this machine, for offering and comparing. */
+export function knownModelsDirs(settings: Settings): string[] {
+  const places = [
+    settings.environment.modelsDir,
+    ...(settings.comfyDir
+      ? [join(settings.comfyDir, "ComfyUI", "models"), join(settings.comfyDir, "models")]
+      : []),
+    join(PATHS.shared, "models"),
+  ];
+  return [...new Set(places.filter((place) => place && existsSync(place)))];
 }
 
 /** Where ComfyUI writes its outputs, or `null` when there is no such folder. */

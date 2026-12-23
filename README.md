@@ -265,6 +265,7 @@ the same lock runs the same thing, on Windows and Linux.
 Making a lock, on any machine:
 
 ```bash
+cp examples/comfy-env.json .                  # a starting point, on CUDA 13
 bun src/index.ts env lock comfy-env.json      # writes comfy-env.lock.json
 bun src/index.ts env install comfy-env.lock.json
 ```
@@ -417,6 +418,7 @@ without `link` the server can still be added by hand.
     "wanted": "<lock id>", "current": "<lock id>",   // null when not managed
     "comfyui": "0.49.0", "python": "3.13.18", "torch": "2.14.1+cu130",
     "cuda": "13.0", "driver": "580.65.06",
+    "memory": { "total": 34359738368, "free": 21474836480 },   // bytes
     "customNodes": [{ "name": "…", "commit": "…" }],
     "blockedPresets": [             // presets from the manifest not to send here
       { "id": "h3", "reason": "missing-nodes", "nodes": ["MiniMaxH3ImageToVideo"] }
@@ -699,6 +701,8 @@ JSON unless noted. Anything not listed is `404`.
     report: EnvironmentReport;               // as in the heartbeat, without blockedPresets
     step: "python" | "packages" | "sources" | "waiting" | "checking" | "switching" | null;
     name: string | null; lockedAt: string | null; canRollBack: boolean; dir: string;
+    models: { dir: string; known: string[];
+              pending: { dir: string; files: number; bytes: number; elsewhere: string | null } | null };
   };
   workflows: WorkflowSummary[];
   workflowDir: string;
@@ -752,7 +756,7 @@ RunData         = { nodeId: string; label: string; values: Record<string, unknow
 UiEvent         = { id: number; at: number;
                     kind: "job-failed" | "upstream-down" | "upstream-up" | "comfy-crashed"
                         | "comfy-gave-up" | "outputs-trimmed"
-                        | "environment-updated" | "environment-failed";
+                        | "models-downloading" | "environment-updated" | "environment-failed";
                     params: Record<string, string> };
 ```
 

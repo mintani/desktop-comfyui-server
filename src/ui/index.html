@@ -429,7 +429,13 @@
               </label>
               <label class="field">
                 <span data-i18n="env.models">Models folder (optional)</span>
-                <input type="text" id="env-models" data-i18n-placeholder="env.modelsPlaceholder" />
+                <input
+                  type="text"
+                  id="env-models"
+                  list="env-models-known"
+                  data-i18n-placeholder="env.modelsPlaceholder"
+                />
+                <datalist id="env-models-known"></datalist>
               </label>
               <label class="field">
                 <span data-i18n="env.args">Extra ComfyUI options (optional)</span>

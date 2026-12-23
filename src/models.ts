@@ -1,7 +1,9 @@
 import { mkdir, rename, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
-import { modelsDirFor } from "./comfy-dirs";
+import { knownModelsDirs, modelsDirFor } from "./comfy-dirs";
 import { lockId, parseLock } from "./env/schema";
+import { pushEvent } from "./events";
+import { formatBytes } from "./outputs";
 import { loadSettings } from "./settings";
 import { isPrivateHost, readJson } from "./upstream";
 import type { Lock } from "./env/schema";
@@ -303,6 +305,57 @@ export function isSyncingModels(): boolean {
   return waiting > 0;
 }
 
+export type PendingModels = {
+  /** Where they are going. */
+  dir: string;
+  files: number;
+  bytes: number;
+  /** Another models folder here that has some of them already. */
+  elsewhere: string | null;
+};
+
+let pending: PendingModels | null = null;
+let announced = "";
+
+/** What is still to be downloaded, for the page. */
+export function pendingModels(): PendingModels | null {
+  return pending;
+}
+
+/**
+ * Work out how much a sync is about to download, and say so before it starts:
+ * with the wrong folder set, tens of gigabytes arrive a second time.
+ */
+async function announceDownloads(dir: string, wanted: Map<string, ManifestModel>): Promise<void> {
+  const others = knownModelsDirs(await loadSettings()).filter((place) => place !== dir);
+  const missing: string[] = [];
+  let bytes = 0;
+  let elsewhere: string | null = null;
+
+  for (const [key, model] of wanted) {
+    const holds = async (place: string) =>
+      (await stat(join(place, model.dest, model.filename)).catch(() => null))?.size ===
+      model.sizeBytes;
+    if (await holds(dir)) continue;
+    missing.push(key);
+    bytes += model.sizeBytes;
+    for (const place of others) {
+      if (!elsewhere && (await holds(place))) elsewhere = place;
+    }
+  }
+
+  pending = missing.length > 0 ? { dir, files: missing.length, bytes, elsewhere } : null;
+  const what = `${dir}\n${missing.join("\n")}`;
+  // Failed downloads are tried again every few minutes; once is enough.
+  if (!pending || what === announced) return;
+  announced = what;
+
+  const size = formatBytes(bytes);
+  console.log(`[models] ${missing.length} file(s), ${size}, to download into ${dir}`);
+  if (elsewhere) console.warn(`[models] some of them are already in ${elsewhere}`);
+  pushEvent("models-downloading", { files: String(missing.length), size, dir });
+}
+
 /**
  * Say which models one side wants, and fetch what is missing. Runs one after
  * another, over everything both sides want: a file they disagree about would
@@ -356,7 +409,7 @@ async function syncNow(): Promise<void> {
     }
     wanted.set(key, model);
   }
-  if (wanted.size === 0) return;
+  await announceDownloads(dir, wanted);
 
   const state = await loadState(dir);
 
@@ -408,6 +461,11 @@ async function syncNow(): Promise<void> {
       await saveState(dir, state);
       ready.set(key, model.sha256);
       console.log(`[models] ${key} ready`);
+      if (pending) {
+        const { files, bytes } = pending;
+        pending =
+          files > 1 ? { ...pending, files: files - 1, bytes: bytes - model.sizeBytes } : null;
+      }
     } catch (err) {
       console.error(`[models] ${key} failed:`, err instanceof Error ? err.message : err);
     }

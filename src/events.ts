@@ -16,6 +16,7 @@ export type UiEventKind =
   | "comfy-crashed"
   | "comfy-gave-up"
   | "outputs-trimmed"
+  | "models-downloading"
   | "environment-updated"
   | "environment-failed";
 

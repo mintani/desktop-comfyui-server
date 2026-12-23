@@ -87,12 +87,18 @@ type EnvironmentView = {
     python?: string;
     torch?: string;
     driver?: string;
+    memory?: { total: number; free: number };
     comfyArgs?: string[];
     customNodes: { name: string; commit: string }[];
   };
   step: "python" | "packages" | "sources" | "waiting" | "checking" | "switching" | null;
   name: string | null;
   canRollBack: boolean;
+  models: {
+    dir: string;
+    known: string[];
+    pending: { dir: string; files: number; bytes: number; elsewhere: string | null } | null;
+  };
 };
 
 type State = {
@@ -208,6 +214,7 @@ const nodes = {
   envForm: el<HTMLFormElement>("env-form"),
   envLock: el<HTMLInputElement>("env-lock"),
   envModels: el<HTMLInputElement>("env-models"),
+  envModelsKnown: el("env-models-known"),
   envArgs: el<HTMLInputElement>("env-args"),
   envFormNote: el("env-form-note"),
   ownSettings: el("own-settings"),
@@ -448,6 +455,17 @@ function renderVitals(state: State): void {
     );
   }
 
+  const { memory } = state.environment.report;
+  if (memory) {
+    chips.push(
+      chip(
+        t("vitals.memory"),
+        `${gb(memory.free)} GB`,
+        memory.free < LOW_MEMORY ? "warn" : undefined,
+      ),
+    );
+  }
+
   chips.push(
     total === 0
       ? chip(t("vitals.agent"), t("vitals.standalone"))
@@ -466,6 +484,12 @@ function renderVitals(state: State): void {
   renderIfChanged(nodes.vitals, "vitals", chips.join(""));
 }
 
+/**
+ * Free memory below which the page speaks up. Video models are moved through main
+ * memory, and with too little of it a run crawls instead of failing.
+ */
+const LOW_MEMORY = 8 * 1024 ** 3;
+
 const ENV_TONE: Record<EnvironmentView["report"]["state"], string> = {
   unmanaged: "idle",
   waiting: "idle",
@@ -478,7 +502,7 @@ const ENV_TONE: Record<EnvironmentView["report"]["state"], string> = {
 let envDirty = false;
 
 function renderEnvironment(state: State): void {
-  const { mode, report, step, name, canRollBack } = state.environment;
+  const { mode, report, step, name, canRollBack, models } = state.environment;
   const managed = mode === "managed";
 
   for (const button of nodes.envMode.querySelectorAll<HTMLElement>("[data-env-mode]")) {
@@ -529,7 +553,29 @@ function renderEnvironment(state: State): void {
     }
   }
   if (tags.length > 0) lines.push(`<div class="slots">${tags.join("")}</div>`);
+  if (report.memory && report.memory.free < LOW_MEMORY) {
+    lines.push(
+      `<p class="error">${t("env.lowMemory", { free: formatBytes(report.memory.free) })}</p>`,
+    );
+  }
+  if (models.dir) {
+    lines.push(`<p class="meta">${t("env.modelsIn", { dir: esc(models.dir) })}</p>`);
+  }
+  if (models.pending) {
+    const { files, bytes, elsewhere } = models.pending;
+    lines.push(
+      `<p class="muted">${t("env.modelsPending", { files, size: formatBytes(bytes) })}</p>`,
+    );
+    if (elsewhere) {
+      lines.push(`<p class="error">${t("env.modelsElsewhere", { dir: esc(elsewhere) })}</p>`);
+    }
+  }
   renderIfChanged(nodes.envStatus, "environment", lines.join(""));
+  renderIfChanged(
+    nodes.envModelsKnown,
+    "models-known",
+    models.known.map((dir) => `<option value="${esc(dir)}"></option>`).join(""),
+  );
 
   if (envDirty) return;
   nodes.envLock.value = state.environment.lockSource;

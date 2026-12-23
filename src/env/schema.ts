@@ -216,6 +216,8 @@ export const reportSchema = z.object({
   cuda: z.string().optional(),
   /** The NVIDIA driver. */
   driver: z.string().optional(),
+  /** This machine's main memory in bytes; `free` is what programs can still get. */
+  memory: z.object({ total: z.number().int(), free: z.number().int() }).optional(),
   /** The options ComfyUI is started with: the lock's, then this machine's own. */
   comfyArgs: z.array(z.string()).optional(),
   customNodes: z.array(z.object({ name: z.string(), commit })),

@@ -170,6 +170,10 @@ const STRINGS = {
     ja: "古い出力を削除しました: {files} ファイル（{size}）",
   },
 
+  "notify.models-downloading": {
+    en: "Downloading {files} models ({size}) into {dir}",
+    ja: "モデル {files} 個（{size}）を {dir} に落とします",
+  },
   "notify.environment-updated": {
     en: "ComfyUI environment updated: {name}",
     ja: "ComfyUI の環境を更新しました: {name}",
@@ -195,6 +199,7 @@ const STRINGS = {
   "vitals.process": { en: "process", ja: "プロセス" },
   "vitals.access": { en: "access", ja: "アクセス" },
   "vitals.work": { en: "work", ja: "受付" },
+  "vitals.memory": { en: "free RAM", ja: "空きメモリ" },
   "vitals.vram": { en: "VRAM", ja: "VRAM" },
   "vitals.progress": { en: "progress", ja: "進捗" },
   "vitals.tokenNeeded": {
@@ -323,6 +328,19 @@ const STRINGS = {
   "env.modelsPlaceholder": {
     en: "your ComfyUI's, or a new one",
     ja: "自分の ComfyUI のもの。なければ新しく作成",
+  },
+  "env.modelsIn": { en: "models in {dir}", ja: "モデルの場所: {dir}" },
+  "env.modelsPending": {
+    en: "Models still to download: {files} files, {size}",
+    ja: "これから落とすモデル: {files} 個、{size}",
+  },
+  "env.modelsElsewhere": {
+    en: "Some of these are already in {dir}. Check the models folder, or they are downloaded twice.",
+    ja: "同じファイルが {dir} にもあります。モデルのフォルダが違うと、落とし直しになります。",
+  },
+  "env.lowMemory": {
+    en: "Only {free} of memory is free. Video generation can become many times slower; close other programs.",
+    ja: "空きメモリが {free} しかありません。動画の生成がとても遅くなることがあります。ほかのアプリを閉じてください。",
   },
   "env.args": { en: "Extra ComfyUI options (optional)", ja: "ComfyUI の追加オプション（任意）" },
   "env.warning": {

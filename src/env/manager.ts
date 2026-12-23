@@ -8,10 +8,12 @@
  */
 
 import { readFile } from "node:fs/promises";
+import { freemem, totalmem } from "node:os";
+import { knownModelsDirs, modelsDirFor } from "../comfy-dirs";
 import { comfyGaveUp, isComfyOurs, startComfy, stopComfy } from "../comfy-process";
 import { COMFY_ACCELERATOR, COMFY_AUTOSTART, COMFY_URL, MODEL_SYNC_INTERVAL_MS } from "../config";
 import { pushEvent } from "../events";
-import { syncModels } from "../models";
+import { pendingModels, syncModels } from "../models";
 import { forgetObjectInfo, missingNodes } from "../object-info";
 import { loadSettings } from "../settings";
 import { latestStatus, refreshStatus } from "../status";
@@ -480,6 +482,7 @@ export async function environmentReport(manifest?: Manifest | null): Promise<Env
     torch,
     cuda: (torch && cudaOf(torch)) ?? undefined,
     driver: driver ?? undefined,
+    memory: { total: totalmem(), free: freemem() },
     comfyArgs:
       managed && currentLock ? [...currentLock.comfyArgs, ...splitCommand(args)] : undefined,
     customNodes: managed
@@ -509,5 +512,10 @@ export async function environmentSnapshot() {
     lockedAt: currentLock?.createdAt ?? null,
     canRollBack: state.previous !== null && step === null,
     dir: PATHS.root,
+    models: {
+      dir: modelsDirFor(settings),
+      known: knownModelsDirs(settings),
+      pending: pendingModels(),
+    },
   };
 }
