@@ -1,4 +1,5 @@
-import { CLIENT_ID } from "./progress";
+import { CLIENT_ID, isListening, runActivity } from "./progress";
+import type { RunActivity } from "./progress";
 import type { ApiWorkflow } from "./slots";
 import type { ComfyStatusResult, GpuStatus, OutputKind, RunData, RunOutput } from "./types";
 
@@ -135,32 +136,161 @@ type NodeOutput = Record<string, unknown> & {
 
 type HistoryEntry = {
   outputs: Record<string, NodeOutput>;
-  status: { completed: boolean; status_str?: string; messages?: unknown[] };
+  status: { completed: boolean; status_str?: string; messages?: unknown[] } | null;
 };
 
-/** Poll `/history` until the run reports completion or the deadline passes. */
+/**
+ * A run ended on purpose: over a limit, or interrupted by someone. Running it
+ * again would take as long or undo that choice, so it is not retried.
+ */
+export class RunStoppedError extends Error {}
+
+export type RunLimits = {
+  /** Longest a run may take once ComfyUI starts it, and longest it may queue. */
+  totalMs: number;
+  /** Longest a run may go without reporting progress. */
+  stallMs: number;
+};
+
+async function getJson<T>(url: string): Promise<T> {
+  const res = await fetch(url, { signal: AbortSignal.timeout(10_000) });
+  if (!res.ok) throw new Error(`${url} failed: HTTP ${res.status}`);
+  return (await res.json()) as T;
+}
+
+/** Queue items are arrays with the prompt id second. */
+function holds(items: unknown[] | undefined, promptId: string): boolean {
+  return items?.some((item) => Array.isArray(item) && item[1] === promptId) ?? false;
+}
+
+type Whereabouts =
+  | { state: "finished"; entry: HistoryEntry }
+  /** `slow` is ComfyUI too busy to answer; `unreachable` is nothing there. */
+  | { state: "running" | "pending" | "missing" | "slow" | "unreachable" };
+
+async function locatePrompt(baseUrl: string, promptId: string): Promise<Whereabouts> {
+  try {
+    const history = await getJson<Record<string, HistoryEntry>>(`${baseUrl}/history/${promptId}`);
+    // ComfyUI writes the entry when the run is over, whichever way it went.
+    const entry = history[promptId];
+    if (entry) return { state: "finished", entry };
+
+    const queue = await getJson<ComfyQueueResponse>(`${baseUrl}/queue`);
+    if (holds(queue.queue_running, promptId)) return { state: "running" };
+    if (holds(queue.queue_pending, promptId)) return { state: "pending" };
+    return { state: "missing" };
+  } catch (err) {
+    const timedOut = err instanceof Error && err.name === "TimeoutError";
+    return { state: timedOut ? "slow" : "unreachable" };
+  }
+}
+
+function duration(ms: number): string {
+  const total = Math.max(0, Math.round(ms / 1000));
+  const minutes = Math.floor(total / 60);
+  return minutes > 0 ? `${minutes}m ${total % 60}s` : `${total}s`;
+}
+
+function nodeLabel(nodeId: string, workflow: ApiWorkflow): string {
+  const node = workflow[nodeId];
+  const name = node?._meta?.title ?? node?.class_type;
+  return name ? `node ${nodeId} (${name})` : `node ${nodeId}`;
+}
+
+/** " at node 12 (KSampler), step 3/20", or nothing when no node was named. */
+function lastPlace(activity: RunActivity | null, workflow: ApiWorkflow): string {
+  if (!activity?.node) return "";
+  const { node, steps } = activity;
+  return ` at ${nodeLabel(node, workflow)}${steps ? `, step ${steps.value}/${steps.max}` : ""}`;
+}
+
+/** Polls in a row that find a run nowhere before it counts as lost. */
+const MAX_MISSES = 3;
+
+/**
+ * Wait for a run to end and return what ComfyUI recorded, or throw the reason
+ * there is nothing to return. A run given up on is stopped in ComfyUI too.
+ *
+ * Time queued behind other work is not running time. `limits` is asked on every
+ * poll, so a limit raised in the UI applies to the run in flight.
+ */
 export async function waitForPrompt(
   baseUrl: string,
   promptId: string,
-  timeoutMs: number,
+  workflow: ApiWorkflow,
+  limits: () => Promise<RunLimits>,
+  { pollMs = 2000, goneMs = 120_000 } = {},
 ): Promise<HistoryEntry> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    await Bun.sleep(2000);
-    try {
-      const res = await fetch(`${baseUrl}/history/${promptId}`, {
-        signal: AbortSignal.timeout(10_000),
-      });
-      if (!res.ok) continue;
-      const history = (await res.json()) as Record<string, HistoryEntry>;
-      const entry = history[promptId];
-      if (entry?.status?.completed) return entry;
-    } catch {
-      // A transient failure mid-run is expected (ComfyUI restarts, brief
-      // network hiccups); keep polling until the deadline instead of failing.
+  const queuedAt = Date.now();
+  let startedAt: number | null = null;
+  let progressAt = queuedAt;
+  let answeredAt = queuedAt;
+  let activity: RunActivity | null = null;
+  let misses = 0;
+
+  const giveUp = async (error: Error): Promise<never> => {
+    await cancelPrompt(baseUrl, promptId).catch((err: unknown) => {
+      console.error(
+        `[comfy] could not stop run ${promptId}:`,
+        err instanceof Error ? err.message : err,
+      );
+    });
+    throw error;
+  };
+
+  for (;;) {
+    await Bun.sleep(pollMs);
+    const found = await locatePrompt(baseUrl, promptId);
+    const now = Date.now();
+    activity = runActivity(promptId) ?? activity;
+
+    if (startedAt === null && (activity || found.state === "running")) {
+      startedAt = activity?.since ?? now;
+      progressAt = startedAt;
+    }
+    if (activity) progressAt = Math.max(progressAt, activity.at);
+    // With the socket down progress cannot be heard, so silence is not a stall.
+    if (found.state === "running" && !isListening()) progressAt = now;
+
+    const ran = duration(now - (startedAt ?? queuedAt));
+    const place = lastPlace(activity, workflow);
+
+    if (found.state === "finished") {
+      const failure = runFailure(found.entry, workflow, ran);
+      if (failure) throw failure;
+      return found.entry;
+    }
+
+    if (found.state !== "unreachable") answeredAt = now;
+    else if (now - answeredAt >= goneMs) {
+      return giveUp(new Error(`ComfyUI went away ${ran} into the run${place}`));
+    }
+
+    // One miss can be the run ending between the two requests.
+    misses = found.state === "missing" ? misses + 1 : 0;
+    if (misses >= MAX_MISSES) {
+      throw new Error(
+        `ComfyUI lost the run after ${ran}${place} — it restarted, or the run was removed`,
+      );
+    }
+
+    const { totalMs, stallMs } = await limits();
+    if (startedAt === null) {
+      if (now - queuedAt >= totalMs) {
+        return giveUp(new RunStoppedError(`run did not start: ${ran} in ComfyUI's queue`));
+      }
+    } else if (now - startedAt >= totalMs) {
+      return giveUp(
+        new RunStoppedError(`run timed out after ${ran}${place} (limit ${duration(totalMs)})`),
+      );
+    } else if (now - progressAt >= stallMs) {
+      return giveUp(
+        new RunStoppedError(
+          `run stopped after ${ran}${place}: no progress for ${duration(now - progressAt)}`,
+        ),
+      );
     }
   }
-  throw new Error(`run timed out after ${Math.round(timeoutMs / 1000)}s`);
 }
 
 const VIDEO_EXT = /\.(mp4|webm|mov|mkv|avi)$/i;
@@ -248,12 +378,58 @@ export function collectData(entry: HistoryEntry, workflow: ApiWorkflow): RunData
   return data;
 }
 
-export function runFailure(entry: HistoryEntry): string | null {
+type FailureDetails = {
+  node_id?: string;
+  exception_type?: string;
+  exception_message?: string;
+};
+
+/** What a finished run failed with, or null when it succeeded. */
+function runFailure(entry: HistoryEntry, workflow: ApiWorkflow, ran: string): Error | null {
   const status = entry.status?.status_str;
-  if (status && status !== "success") {
-    return `ComfyUI reported "${status}": ${JSON.stringify(entry.status.messages ?? [])}`;
+  if (!status || status === "success") return null;
+
+  const messages = entry.status?.messages ?? [];
+  for (const message of messages) {
+    if (!Array.isArray(message)) continue;
+    const [type, details] = message as [string, FailureDetails | undefined];
+    const place = details?.node_id ? ` at ${nodeLabel(details.node_id, workflow)}` : "";
+
+    if (type === "execution_interrupted") {
+      return new RunStoppedError(`run interrupted after ${ran}${place}`);
+    }
+    if (type === "execution_error") {
+      const reason = [details?.exception_type, details?.exception_message?.trim()]
+        .filter(Boolean)
+        .join(": ");
+      return new Error(`run failed after ${ran}${place}: ${reason || "no reason given"}`);
+    }
   }
-  return null;
+  return new Error(`ComfyUI reported "${status}" after ${ran}: ${JSON.stringify(messages)}`);
+}
+
+async function postJson(url: string, body: unknown): Promise<void> {
+  const res = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(10_000),
+  });
+  if (!res.ok) throw new Error(`${url} failed: HTTP ${res.status}`);
+}
+
+/**
+ * Take one run off ComfyUI, waiting or running, and leave every other alone.
+ *
+ * An older ComfyUI ignores the id sent to `/interrupt` and aborts whatever is
+ * running, so it is only sent once the queue shows this run is the one.
+ */
+async function cancelPrompt(baseUrl: string, promptId: string): Promise<void> {
+  await postJson(`${baseUrl}/queue`, { delete: [promptId] });
+  const queue = await getJson<ComfyQueueResponse>(`${baseUrl}/queue`);
+  if (holds(queue.queue_running, promptId)) {
+    await postJson(`${baseUrl}/interrupt`, { prompt_id: promptId });
+  }
 }
 
 /** Ask ComfyUI to abort whatever it is running now. */

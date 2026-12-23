@@ -105,7 +105,15 @@ type State = {
     }[];
   };
   upstreams: UpstreamView[];
-  settings: { comfyDir: string; comfyCommand: string; outputCleanupDays: number };
+  settings: {
+    comfyDir: string;
+    comfyCommand: string;
+    outputCleanupDays: number;
+    /** Null follows the default beside it. */
+    jobTimeoutMinutes: number | null;
+    jobStallMinutes: number | null;
+    jobLimitDefaults: { timeoutMinutes: number; stallMinutes: number };
+  };
   /** ComfyUI's output folder as last scanned; null when there is none. */
   outputs: { dir: string; files: number; bytes: number; scannedAt: number } | null;
   mode: RunMode;
@@ -178,6 +186,9 @@ const nodes = {
   acceptFrom: el<HTMLInputElement>("accept-from"),
   acceptTo: el<HTMLInputElement>("accept-to"),
   acceptNote: el("accept-note"),
+  limitsTimeout: el<HTMLInputElement>("limits-timeout"),
+  limitsStall: el<HTMLInputElement>("limits-stall"),
+  limitsNote: el("limits-note"),
   desktopAutostart: el<HTMLInputElement>("desktop-autostart"),
   desktopNote: el("desktop-note"),
   notifyEnabled: el<HTMLInputElement>("notify-enabled"),
@@ -1041,6 +1052,20 @@ function syncAccepting(state: State): void {
   if (document.activeElement !== nodes.acceptTo) nodes.acceptTo.value = schedule.to;
 }
 
+/** An unset limit shows its default as the placeholder rather than as a value. */
+function syncLimits({ settings }: State): void {
+  const { jobTimeoutMinutes, jobStallMinutes, jobLimitDefaults } = settings;
+  nodes.limitsTimeout.placeholder = String(jobLimitDefaults.timeoutMinutes);
+  nodes.limitsStall.placeholder = String(jobLimitDefaults.stallMinutes);
+
+  if (document.activeElement !== nodes.limitsTimeout) {
+    nodes.limitsTimeout.value = String(jobTimeoutMinutes ?? "");
+  }
+  if (document.activeElement !== nodes.limitsStall) {
+    nodes.limitsStall.value = String(jobStallMinutes ?? "");
+  }
+}
+
 /** Send one change, then let the next poll confirm it. */
 async function saveAccepting(path: string, body: unknown): Promise<void> {
   acceptBusy = true;
@@ -1210,6 +1235,7 @@ function render(state: State): void {
   syncOutputs(state);
   syncMode(state);
   syncAccepting(state);
+  syncLimits(state);
   syncDesktop(state);
   syncNotify(state);
 }
@@ -1603,6 +1629,28 @@ nodes.outputsAuto.addEventListener("change", async () => {
   );
   void poll();
 });
+
+function wireLimit(input: HTMLInputElement, key: "jobTimeoutMinutes" | "jobStallMinutes"): void {
+  input.addEventListener("change", async () => {
+    // A number box reads as empty when what was typed is not a number.
+    if (!input.validity.valid) {
+      setNote(nodes.limitsNote, t("limits.invalid"), true);
+      return;
+    }
+    const result = await post("/api/settings", {
+      [key]: input.value === "" ? null : Number(input.value),
+    });
+    setNote(
+      nodes.limitsNote,
+      result.ok ? t("limits.saved") : (result.error ?? t("comfy.saveFailed")),
+      !result.ok,
+    );
+    void poll();
+  });
+}
+
+wireLimit(nodes.limitsTimeout, "jobTimeoutMinutes");
+wireLimit(nodes.limitsStall, "jobStallMinutes");
 
 nodes.desktopOpen.addEventListener("click", () => toggle(DESKTOP_POPOVER));
 nodes.modeOpen.addEventListener("click", () => toggle(MODE_POPOVER));
