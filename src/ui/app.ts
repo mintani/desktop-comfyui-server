@@ -97,7 +97,13 @@ type EnvironmentView = {
   models: {
     dir: string;
     known: string[];
-    pending: { dir: string; files: number; bytes: number; elsewhere: string | null } | null;
+    tasks: {
+      key: string;
+      state: "waiting" | "checking" | "downloading" | "failed";
+      bytes: number;
+      received: number;
+      reason?: string;
+    }[];
   };
 };
 
@@ -501,6 +507,23 @@ const ENV_TONE: Record<EnvironmentView["report"]["state"], string> = {
 
 let envDirty = false;
 
+const MODEL_TONE = { waiting: "idle", checking: "run", downloading: "run", failed: "bad" };
+
+/** The models that are not in place yet, each with how it is going. */
+function modelList(tasks: EnvironmentView["models"]["tasks"]): string {
+  const left = tasks.reduce((sum, task) => sum + task.bytes - task.received, 0);
+  const rows = tasks.map((task) => {
+    const percent = Math.floor((task.received / task.bytes) * 100);
+    const label = t(`models.${task.state}`, { percent });
+    return `<div class="entry">
+      <div class="entry-head"><span class="state"><span class="dot ${MODEL_TONE[task.state]}"></span>${label}</span><span class="mono">${esc(task.key)}</span><span class="spacer"></span><span class="mono muted">${formatBytes(task.bytes)}</span></div>
+      ${task.reason ? `<p class="error">${esc(task.reason)}</p>` : ""}
+    </div>`;
+  });
+  const summary = t("models.left", { files: tasks.length, size: formatBytes(left) });
+  return `<p class="muted">${summary}</p><div class="ledger">${rows.join("")}</div>`;
+}
+
 function renderEnvironment(state: State): void {
   const { mode, report, step, name, canRollBack, models } = state.environment;
   const managed = mode === "managed";
@@ -561,15 +584,7 @@ function renderEnvironment(state: State): void {
   if (models.dir) {
     lines.push(`<p class="meta">${t("env.modelsIn", { dir: esc(models.dir) })}</p>`);
   }
-  if (models.pending) {
-    const { files, bytes, elsewhere } = models.pending;
-    lines.push(
-      `<p class="muted">${t("env.modelsPending", { files, size: formatBytes(bytes) })}</p>`,
-    );
-    if (elsewhere) {
-      lines.push(`<p class="error">${t("env.modelsElsewhere", { dir: esc(elsewhere) })}</p>`);
-    }
-  }
+  if (models.tasks.length > 0) lines.push(modelList(models.tasks));
   renderIfChanged(nodes.envStatus, "environment", lines.join(""));
   renderIfChanged(
     nodes.envModelsKnown,

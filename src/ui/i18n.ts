@@ -330,14 +330,14 @@ const STRINGS = {
     ja: "自分の ComfyUI のもの。なければ新しく作成",
   },
   "env.modelsIn": { en: "models in {dir}", ja: "モデルの場所: {dir}" },
-  "env.modelsPending": {
-    en: "Models still to download: {files} files, {size}",
-    ja: "これから落とすモデル: {files} 個、{size}",
+  "models.left": {
+    en: "Models not in place yet: {files}, {size} to go",
+    ja: "まだ揃っていないモデル: {files} 個、残り {size}",
   },
-  "env.modelsElsewhere": {
-    en: "Some of these are already in {dir}. Check the models folder, or they are downloaded twice.",
-    ja: "同じファイルが {dir} にもあります。モデルのフォルダが違うと、落とし直しになります。",
-  },
+  "models.waiting": { en: "waiting", ja: "順番待ち" },
+  "models.checking": { en: "checking", ja: "確認中" },
+  "models.downloading": { en: "downloading {percent}%", ja: "取得中 {percent}%" },
+  "models.failed": { en: "failed, will be tried again", ja: "失敗（また試します）" },
   "env.lowMemory": {
     en: "Only {free} of memory is free. Video generation can become many times slower; close other programs.",
     ja: "空きメモリが {free} しかありません。動画の生成がとても遅くなることがあります。ほかのアプリを閉じてください。",

@@ -5,7 +5,11 @@ import { join, resolve } from "node:path";
 import { PATHS } from "./env/store";
 import type { Settings } from "./settings";
 
-/** The portable bundle keeps ComfyUI one level down. */
+/** The portable bundle keeps ComfyUI one level down, and that is the folder it reads. */
+function isPortable(comfyDir: string): boolean {
+  return existsSync(join(comfyDir, "ComfyUI", "main.py"));
+}
+
 function insideComfy(comfyDir: string, folder: string): string | null {
   if (!comfyDir) return null;
   const portable = join(comfyDir, "ComfyUI", folder);
@@ -27,10 +31,9 @@ export function modelsDirFor(settings: Settings): string {
     );
   }
   if (!settings.comfyDir) return "";
-  const plain = join(settings.comfyDir, "models");
-  // The portable bundle has none here, unless an older version of this app
-  // downloaded into it. Then it stays in use, so nothing is fetched twice.
-  return existsSync(plain) ? plain : (insideComfy(settings.comfyDir, "models") ?? plain);
+  return isPortable(settings.comfyDir)
+    ? join(settings.comfyDir, "ComfyUI", "models")
+    : join(settings.comfyDir, "models");
 }
 
 /** Models folders that are already on this machine, for offering and comparing. */

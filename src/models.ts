@@ -1,4 +1,4 @@
-import { mkdir, rename, rm, stat } from "node:fs/promises";
+import { copyFile, link, mkdir, rename, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { knownModelsDirs, modelsDirFor } from "./comfy-dirs";
 import { lockId, parseLock } from "./env/schema";
@@ -250,7 +250,11 @@ let warnedNoDir = false;
  * server that keeps sending past it is not sending the model, and would fill
  * the disk before the hash check ever ran.
  */
-async function downloadModel(model: ManifestModel, target: string): Promise<void> {
+async function downloadModel(
+  model: ManifestModel,
+  target: string,
+  onProgress: (received: number) => void,
+): Promise<void> {
   const tmp = `${target}.part`;
   const res = await fetch(model.url, {
     signal: AbortSignal.timeout(30 * 60_000),
@@ -276,6 +280,7 @@ async function downloadModel(model: ManifestModel, target: string): Promise<void
       }
       hasher.update(chunk);
       writer.write(chunk);
+      onProgress(written);
     }
     await writer.end();
   } catch (err) {
@@ -305,55 +310,87 @@ export function isSyncingModels(): boolean {
   return waiting > 0;
 }
 
-export type PendingModels = {
-  /** Where they are going. */
-  dir: string;
-  files: number;
+/** A model that is not in place yet, and how that is going. */
+export type ModelTask = {
+  /** "dest/filename". */
+  key: string;
+  state: "waiting" | "checking" | "downloading" | "failed";
   bytes: number;
-  /** Another models folder here that has some of them already. */
-  elsewhere: string | null;
+  received: number;
+  /** Why it failed. It is tried again with the next sync. */
+  reason?: string;
 };
 
-let pending: PendingModels | null = null;
+const tasks = new Map<string, ModelTask>();
 let announced = "";
 
-/** What is still to be downloaded, for the page. */
-export function pendingModels(): PendingModels | null {
-  return pending;
+/** The models still missing, for the page. */
+export function modelTasks(): ModelTask[] {
+  return [...tasks.values()];
+}
+
+/** Signed links are as good as a password while they last. */
+function reasonOf(err: unknown): string {
+  const text = err instanceof Error ? err.message : String(err);
+  return text.replace(/https?:\/\/\S+/g, "(URL)").slice(0, 300);
+}
+
+async function sizeOf(path: string): Promise<number | null> {
+  const found = await stat(path).catch(() => null);
+  return found?.isFile() ? found.size : null;
+}
+
+/** The same file in another models folder of this machine, judged by its size. */
+async function findElsewhere(model: ManifestModel, others: string[]): Promise<string | null> {
+  for (const other of others) {
+    const path = join(other, model.dest, model.filename);
+    if ((await sizeOf(path)) === model.sizeBytes) return path;
+  }
+  return null;
 }
 
 /**
- * Work out how much a sync is about to download, and say so before it starts:
- * with the wrong folder set, tens of gigabytes arrive a second time.
+ * List what is missing, and say how much is about to be downloaded before it
+ * starts: with the wrong folder set, that is tens of gigabytes a second time.
  */
-async function announceDownloads(dir: string, wanted: Map<string, ManifestModel>): Promise<void> {
-  const others = knownModelsDirs(await loadSettings()).filter((place) => place !== dir);
-  const missing: string[] = [];
-  let bytes = 0;
-  let elsewhere: string | null = null;
-
+async function planTasks(
+  dir: string,
+  wanted: Map<string, ManifestModel>,
+  others: string[],
+): Promise<void> {
+  tasks.clear();
+  const downloads: string[] = [];
+  let total = 0;
   for (const [key, model] of wanted) {
-    const holds = async (place: string) =>
-      (await stat(join(place, model.dest, model.filename)).catch(() => null))?.size ===
-      model.sizeBytes;
-    if (await holds(dir)) continue;
-    missing.push(key);
-    bytes += model.sizeBytes;
-    for (const place of others) {
-      if (!elsewhere && (await holds(place))) elsewhere = place;
-    }
+    if (ready.get(key) === model.sha256) continue;
+    if ((await sizeOf(join(dir, model.dest, model.filename))) === model.sizeBytes) continue;
+    tasks.set(key, { key, state: "waiting", bytes: model.sizeBytes, received: 0 });
+    if (await findElsewhere(model, others)) continue;
+    downloads.push(key);
+    total += model.sizeBytes;
   }
 
-  pending = missing.length > 0 ? { dir, files: missing.length, bytes, elsewhere } : null;
-  const what = `${dir}\n${missing.join("\n")}`;
+  const what = `${dir}\n${downloads.join("\n")}`;
   // Failed downloads are tried again every few minutes; once is enough.
-  if (!pending || what === announced) return;
+  if (downloads.length === 0 || what === announced) return;
   announced = what;
 
-  const size = formatBytes(bytes);
-  console.log(`[models] ${missing.length} file(s), ${size}, to download into ${dir}`);
-  if (elsewhere) console.warn(`[models] some of them are already in ${elsewhere}`);
-  pushEvent("models-downloading", { files: String(missing.length), size, dir });
+  const size = formatBytes(total);
+  console.log(`[models] ${downloads.length} file(s), ${size}, to download into ${dir}`);
+  pushEvent("models-downloading", { files: String(downloads.length), size, dir });
+}
+
+/**
+ * Take a file this machine already has instead of downloading it again. The
+ * original stays. A hard link costs no space; on another drive it is a copy.
+ */
+async function reuseFile(source: string, model: ManifestModel, target: string): Promise<boolean> {
+  if ((await hashFile(source)) !== model.sha256) return false;
+  const tmp = `${target}.part`;
+  await rm(tmp, { force: true });
+  await link(source, tmp).catch(() => copyFile(source, tmp));
+  await rename(tmp, target);
+  return true;
 }
 
 /**
@@ -409,7 +446,8 @@ async function syncNow(): Promise<void> {
     }
     wanted.set(key, model);
   }
-  await announceDownloads(dir, wanted);
+  const others = knownModelsDirs(await loadSettings()).filter((place) => place !== dir);
+  await planTasks(dir, wanted, others);
 
   const state = await loadState(dir);
 
@@ -419,6 +457,7 @@ async function syncNow(): Promise<void> {
     ready.delete(key);
     const destDir = join(dir, model.dest);
     const target = join(destDir, model.filename);
+    const task: ModelTask = { key, state: "checking", bytes: model.sizeBytes, received: 0 };
     try {
       await mkdir(destDir, { recursive: true });
 
@@ -437,11 +476,13 @@ async function syncNow(): Promise<void> {
         // Right size but no (or stale) note: hash it once and record it.
         if (existing.size === model.sizeBytes) {
           console.log(`[models] verifying ${key} (${existing.size} bytes)`);
+          tasks.set(key, task);
           const digest = await hashFile(target);
           if (digest === model.sha256) {
             state[key] = { sha256: digest, mtimeMs: existing.mtimeMs };
             await saveState(dir, state);
             ready.set(key, model.sha256);
+            tasks.delete(key);
             continue;
           }
           console.error(`[models] ${key} hash mismatch — re-downloading`);
@@ -450,24 +491,33 @@ async function syncNow(): Promise<void> {
             `[models] ${key} size mismatch (${existing.size} != ${model.sizeBytes}) — re-downloading`,
           );
         }
-        await rm(target, { force: true });
+        // A file this app did not put here is the user's: out of the way, not gone.
+        if (noted) await rm(target, { force: true });
+        else await rename(target, `${target}.replaced-${Date.now()}`);
         delete state[key];
       }
 
-      console.log(`[models] downloading ${key} (${model.sizeBytes} bytes)`);
-      await downloadModel(model, target);
+      tasks.set(key, task);
+      const source = await findElsewhere(model, others);
+      if (source && (await reuseFile(source, model, target))) {
+        console.log(`[models] ${key} taken from ${source}`);
+      } else {
+        console.log(`[models] downloading ${key} (${model.sizeBytes} bytes)`);
+        task.state = "downloading";
+        await downloadModel(model, target, (received) => {
+          task.received = received;
+        });
+      }
       const downloaded = await stat(target);
       state[key] = { sha256: model.sha256, mtimeMs: downloaded.mtimeMs };
       await saveState(dir, state);
       ready.set(key, model.sha256);
       console.log(`[models] ${key} ready`);
-      if (pending) {
-        const { files, bytes } = pending;
-        pending =
-          files > 1 ? { ...pending, files: files - 1, bytes: bytes - model.sizeBytes } : null;
-      }
+      tasks.delete(key);
     } catch (err) {
-      console.error(`[models] ${key} failed:`, err instanceof Error ? err.message : err);
+      const reason = reasonOf(err);
+      console.error(`[models] ${key} failed: ${reason}`);
+      tasks.set(key, { ...task, state: "failed", reason });
     }
   }
 }

@@ -576,7 +576,11 @@ preset in the heartbeat's `blockedPresets`. With `environment.required`, a host
 on any other environment claims nothing. The lock is installed only where the
 user allowed this server to send one.
 
-A `sha256` that changes under the same name replaces the file. `filename` and
+In the portable bundle
+that is `ComfyUI/models`, the folder it reads. A file another models folder on
+the machine already has is checked and reused instead of downloaded. A `sha256`
+that changes under the same name replaces the file; one the app did not put
+there is kept beside it as `<name>.replaced-…`. `filename` and
 `dest` must be single path segments; anything with a separator
 or made of dots is rejected. `PUT /object-info` follows the same sync and
 carries ComfyUI's `/object_info` verbatim (several megabytes), only when its
@@ -702,7 +706,8 @@ JSON unless noted. Anything not listed is `404`.
     step: "python" | "packages" | "sources" | "waiting" | "checking" | "switching" | null;
     name: string | null; lockedAt: string | null; canRollBack: boolean; dir: string;
     models: { dir: string; known: string[];
-              pending: { dir: string; files: number; bytes: number; elsewhere: string | null } | null };
+              tasks: { key: string; state: "waiting" | "checking" | "downloading" | "failed";
+                       bytes: number; received: number; reason?: string }[] };   // not in place yet
   };
   workflows: WorkflowSummary[];
   workflowDir: string;
