@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   checkModelsAreRead,
+  dropModels,
   fetchManifest,
   getReadyModels,
   getUnreadModels,
@@ -252,4 +253,61 @@ test("model names Windows cannot hold are left out of a manifest", async () => {
   });
   await jobs.stop(true);
   expect(manifest?.presets[0]?.models.map((model) => model.filename)).toEqual([names.at(-1)!]);
+});
+
+test.skipIf(process.platform === "win32")(
+  "a download that does not fit on the disk replaces nothing",
+  async () => {
+    const root = await mkdtemp(join(tmpdir(), "short-disk-"));
+    // Past the limit a write fails like on a full disk, instead of ending the process.
+    const child = Bun.spawn(
+      [
+        "bash",
+        "-c",
+        `trap '' XFSZ; ulimit -f 1000; exec "$0" "$@"`,
+        process.execPath,
+        join(import.meta.dir, "../test/short-disk.ts"),
+        root,
+      ],
+      { stdout: "pipe", stderr: "ignore" },
+    );
+    const output = await new Response(child.stdout).text();
+    const { sizes, ready, tasks } = JSON.parse(/^RESULT (.*)$/m.exec(output)![1]!);
+    expect(sizes).toEqual([["a", 1000]]);
+    expect(ready).toEqual([]);
+    expect(tasks[0].state).toBe("failed");
+  },
+  20_000,
+);
+
+test("a model larger than the free space is not begun", async () => {
+  requests.length = 0;
+  await syncModels("servers", [{ ...lora("huge", "x"), sizeBytes: 2 ** 50 }]);
+  expect(modelTasks()[0]?.reason).toContain("free");
+  expect(requests).toEqual([]);
+});
+
+test("a model nobody wants any more is not downloaded on", async () => {
+  await syncModels("servers", []);
+  requests.length = 0;
+  const sync = syncModels("environment", [
+    lora("dropped", "from the net", "/slow"),
+    lora("after", "from the net"),
+  ]);
+  while (requests.length === 0) await Bun.sleep(10);
+  dropModels("environment");
+  await sync;
+  expect(requests).toEqual(["/slow"]);
+  expect(modelTasks()).toEqual([]);
+  expect(await contents("dropped")).toEqual([]);
+
+  await syncModels("servers", []);
+  expect(requests).toEqual(["/slow"]);
+});
+
+test("a finished download is cleared away when the old version is wanted again", async () => {
+  await writeFile(join(read, "back"), "version one");
+  await writeFile(join(read, "back.part-done"), "from the net");
+  await syncModels("servers", [lora("back", "version one")]);
+  expect(await contents("back")).toEqual(["version one"]);
 });

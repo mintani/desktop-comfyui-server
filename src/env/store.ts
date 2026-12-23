@@ -86,8 +86,14 @@ export type WantedLock = { source: LockSource; lock: Lock };
 
 export async function readWantedLock(): Promise<WantedLock | null> {
   if (!existsSync(PATHS.wanted)) return null;
-  const { source, lock } = JSON.parse(await readFile(PATHS.wanted, "utf8")) as WantedLock;
-  return { source, lock: parseLock(lock) };
+  try {
+    const { source, lock } = JSON.parse(await readFile(PATHS.wanted, "utf8")) as WantedLock;
+    return { source, lock: parseLock(lock) };
+  } catch (err) {
+    // Only a copy: its source sends it again.
+    console.warn(`[environment] ${PATHS.wanted} cannot be read:`, err);
+    return null;
+  }
 }
 
 export async function writeWantedLock(wanted: WantedLock): Promise<void> {

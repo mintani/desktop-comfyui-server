@@ -13,7 +13,7 @@ import { knownModelsDirs, modelsDirFor } from "../comfy-dirs";
 import { comfyGaveUp, isComfyOurs, startComfy, stopComfy } from "../comfy-process";
 import { COMFY_ACCELERATOR, COMFY_AUTOSTART, COMFY_URL, MODEL_SYNC_INTERVAL_MS } from "../config";
 import { pushEvent } from "../events";
-import { getUnreadModels, modelTasks, syncModels } from "../models";
+import { dropModels, getUnreadModels, modelTasks, syncModels } from "../models";
 import { forgetObjectInfo, missingNodes } from "../object-info";
 import { publicReason, shortAddress } from "../redact";
 import { loadSettings } from "../settings";
@@ -309,6 +309,7 @@ async function bringUpToDate(settings: Settings, repair: boolean): Promise<void>
   }
   if (!wanted) {
     wantedId = null;
+    dropModels("environment");
     await autostart();
     drift = state.current ? await findDrift(state.current) : null;
     return;
@@ -318,6 +319,7 @@ async function bringUpToDate(settings: Settings, repair: boolean): Promise<void>
   const id = lockId(lock);
   wantedId = id;
   if (lock.models.length > 0) void syncModels("environment", lock.models);
+  else dropModels("environment");
 
   await autostart();
   if (state.current?.lockId === id && !repair) {
@@ -382,7 +384,11 @@ export function syncEnvironment({ repair = false } = {}): Promise<void> {
     if (!repair) syncQueued = false;
     driver = await readDriver();
     const settings = await loadSettings();
-    if (settings.environment.mode !== "managed") return;
+    if (settings.environment.mode !== "managed") {
+      // They would go to the user's own ComfyUI from here on.
+      dropModels("environment");
+      return;
+    }
     try {
       await bringUpToDate(settings, repair);
       problem = null;
@@ -404,6 +410,9 @@ export function retryEnvironment(): void {
 export function repairEnvironment(): void {
   if (step) throw new Error(BUSY);
   if (!state.current) throw new Error("nothing is installed yet");
+  if (!wantedId) {
+    throw new Error("there is no lock to install from: name one, or allow a job server to send it");
+  }
   void syncEnvironment({ repair: true });
 }
 

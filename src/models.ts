@@ -1,4 +1,5 @@
-import { copyFile, link, lstat, mkdir, rename, rm, stat } from "node:fs/promises";
+import { copyFile, link, lstat, mkdir, open, rename, rm, stat, statfs } from "node:fs/promises";
+import type { FileHandle } from "node:fs/promises";
 import { join } from "node:path";
 import { knownModelsDirs, modelsDirFor } from "./comfy-dirs";
 import { MODEL_STALL_MS } from "./config";
@@ -69,8 +70,15 @@ function keyOf(model: ManifestModel): string {
 
 // The server validates too, but this side writes to the filesystem, so it
 // guards itself: names with separators or dots-only could point outside models/.
+const refusedNames = new Set<string>();
+
 function isSafeName(value: string): boolean {
-  return isPortableName(value);
+  if (isPortableName(value)) return true;
+  if (!refusedNames.has(value)) {
+    refusedNames.add(value);
+    console.warn(`[models] left out: ${JSON.stringify(value)} cannot be a file name everywhere`);
+  }
+  return false;
 }
 
 /**
@@ -299,6 +307,25 @@ const wantedBy: Record<"environment" | "servers", ManifestModel[]> = {
   environment: [],
   servers: [],
 };
+/** Whether anyone still asks for this very version. */
+function isWanted(model: ManifestModel): boolean {
+  return [...wantedBy.environment, ...wantedBy.servers].some(
+    (one) => one.sha256 === model.sha256 && keyOf(one) === keyOf(model),
+  );
+}
+
+/**
+ * Stop fetching what one side asked for, a download under way included. What is
+ * already in place stays.
+ */
+export function dropModels(from: "environment" | "servers"): void {
+  wantedBy[from] = [];
+  for (const [key, { state }] of tasks) {
+    const asked = [...wantedBy.environment, ...wantedBy.servers].some((one) => keyOf(one) === key);
+    if (!asked && (state === "waiting" || state === "failed")) tasks.delete(key);
+  }
+}
+
 let syncing = Promise.resolve();
 /** The run that has not begun yet, if there is one. */
 let queued: Promise<void> | null = null;
@@ -325,7 +352,7 @@ async function downloadModel(
 
   // Whatever an earlier run left could be longer, or a link to another file.
   await rm(into, { force: true });
-  let writer: Bun.FileSink | null = null;
+  let file: FileHandle | null = null;
   try {
     const res = await fetch(model.url, { signal: silence.signal, redirect: "follow" });
     if (!res.ok || !res.body) throw new Error(`download failed: HTTP ${res.status}`);
@@ -338,7 +365,8 @@ async function downloadModel(
     // Hash while downloading; writing tens of gigabytes and then reading them
     // back to hash would double the disk traffic.
     const hasher = new Bun.CryptoHasher("sha256");
-    writer = Bun.file(into).writer();
+    // Not `Bun.file().writer()`, which says nothing about a write that failed.
+    file = await open(into, "w");
     let written = 0;
     for await (const chunk of res.body) {
       clearTimeout(timer);
@@ -348,12 +376,15 @@ async function downloadModel(
         throw new Error(`more than the ${model.sizeBytes} bytes the manifest promised`);
       }
       hasher.update(chunk);
-      writer.write(chunk);
+      for (let at = 0; at < chunk.byteLength; ) {
+        at += (await file.write(chunk, at)).bytesWritten;
+      }
       onProgress(written);
     }
     clearTimeout(timer);
-    await writer.end();
-    writer = null;
+    await file.sync();
+    await file.close();
+    file = null;
 
     if (written !== model.sizeBytes) {
       throw new Error(`download ended at ${written} of ${model.sizeBytes} bytes`);
@@ -364,7 +395,7 @@ async function downloadModel(
     }
   } catch (err) {
     try {
-      await writer?.end();
+      await file?.close();
     } catch {
       // Already failing; the partial file is what matters, and it goes next.
     }
@@ -372,6 +403,15 @@ async function downloadModel(
     throw silence.signal.aborted ? silence.signal.reason : err;
   } finally {
     clearTimeout(timer);
+  }
+}
+
+/** Say so before a download that cannot fit, rather than fill the disk each time. */
+async function checkFreeSpace(dir: string, bytes: number): Promise<void> {
+  const { bavail, bsize } = await statfs(dir);
+  const free = bavail * bsize;
+  if (free < bytes) {
+    throw new Error(`needs ${formatBytes(bytes)} of disk space, ${formatBytes(free)} is free`);
   }
 }
 
@@ -555,10 +595,12 @@ async function syncNow(): Promise<void> {
 
   for (const [key, model] of wanted) {
     if (ready.get(key) === model.sha256) continue;
+    if (!isWanted(model)) continue;
     // A new file under a known name: not there until it has been fetched.
     ready.delete(key);
     const destDir = join(dir, model.dest);
     const target = join(destDir, model.filename);
+    const finished = `${target}.part-done`;
     const task: ModelTask = { key, state: "checking", bytes: model.sizeBytes, received: 0 };
     try {
       await mkdir(destDir, { recursive: true });
@@ -577,6 +619,8 @@ async function syncNow(): Promise<void> {
         if (noted.sha256 === model.sha256) {
           ready.set(key, model.sha256);
           tasks.delete(key);
+          // Another version that was fetched but never took this one's place.
+          await rm(finished, { force: true });
           continue;
         }
       }
@@ -586,7 +630,6 @@ async function syncNow(): Promise<void> {
       // finished file is kept when it cannot be put in place, as Windows refuses
       // while ComfyUI has the old one open.
       tasks.set(key, task);
-      const finished = `${target}.part-done`;
       let downloadedSize: number | undefined;
       const source = await findElsewhere(model, others);
       if (
@@ -601,11 +644,19 @@ async function syncNow(): Promise<void> {
         console.log(`[models] downloading ${key} (${model.sizeBytes} bytes)`);
         task.state = "downloading";
         const partial = `${target}.part`;
+        await checkFreeSpace(destDir, model.sizeBytes);
         await downloadModel(model, partial, (received) => {
+          if (!isWanted(model)) throw new Error("not wanted any more");
           task.received = received;
         });
         await rename(partial, finished);
         downloadedSize = model.sizeBytes;
+      }
+      // What was hashed is what arrived; this is what the disk kept of it.
+      const kept = await sizeOf(finished);
+      if (kept !== model.sizeBytes) {
+        await rm(finished, { force: true });
+        throw new Error(`only ${kept ?? 0} of ${model.sizeBytes} bytes were written`);
       }
       await putInPlace(finished, target, noted);
       const { mtimeMs } = await stat(target);
@@ -615,6 +666,11 @@ async function syncNow(): Promise<void> {
       console.log(`[models] ${key} ready`);
       tasks.delete(key);
     } catch (err) {
+      if (!isWanted(model)) {
+        console.log(`[models] ${key} is not wanted any more`);
+        tasks.delete(key);
+        continue;
+      }
       const reason = publicReason(err).slice(0, 300);
       console.error(`[models] ${key} failed: ${reason}`);
       tasks.set(key, { ...task, state: "failed", reason });

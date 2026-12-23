@@ -31,6 +31,7 @@ import {
 } from "./upstream";
 import {
   checkModelsAreRead,
+  dropModels,
   fetchManifest,
   getReadyModels,
   isSyncingModels,
@@ -428,6 +429,7 @@ async function syncWithUpstreams() {
   const servers = upstreams;
   if (servers.length === 0) {
     offerLocks([]);
+    dropModels("servers");
     return;
   }
   await Promise.all(

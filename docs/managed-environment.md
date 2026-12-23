@@ -185,8 +185,8 @@ A machine takes its lock from the first of these that has one:
    environment* ticked
 
 The last lock from a server is kept for when that server is out of reach. Once
-the box is cleared or the server removed, it is not installed any more; what is
-already installed keeps running.
+the box is cleared or the server removed, it is not installed any more, and
+neither are its models downloaded; what is already installed keeps running.
 
 A server adds two optional things to the manifest:
 

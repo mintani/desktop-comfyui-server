@@ -7,6 +7,7 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { serveComfy, writeFakeEnv } from "../../test/fake-comfy";
 import { makeLock } from "../../test/fixtures";
+import { modelTasks, syncModels } from "../models";
 import { EMPTY_SETTINGS, loadSettings, saveSettings } from "../settings";
 import * as build from "./build";
 import { lockId } from "./schema";
@@ -110,6 +111,58 @@ onUnix("a lock is not used any more once its server may not send one", async () 
   manager.offerLocks(from(second));
   await manager.syncEnvironment();
   expect(built).toBe(tried + 1);
+});
+
+const withModel = (lock: Lock): Lock => ({
+  ...lock,
+  models: [
+    {
+      dest: "loras",
+      filename: "from-lock",
+      // Nothing listens there, so it stays on the list as failed.
+      url: "https://127.0.0.1:1/from-lock",
+      sha256: "a".repeat(64),
+      sizeBytes: 5,
+    },
+  ],
+});
+
+onUnix.each([
+  ["permission is withdrawn", () => saveSettings({ upstreams: [] })],
+  [
+    "the user's own ComfyUI is chosen",
+    async () => {
+      const comfyDir = await mkdtemp(join(tmpdir(), "own-"));
+      await saveSettings({ comfyDir });
+      await managed({ mode: "own" });
+    },
+  ],
+  ["the next lock has none", async () => manager.offerLocks(from(second))],
+])("the models of a lock are left alone once %s", async (_name, change) => {
+  manager.offerLocks(from(withModel(first)));
+  await manager.syncEnvironment();
+  await syncModels("servers", []);
+  expect(modelTasks()).toMatchObject([{ key: "loras/from-lock", state: "failed" }]);
+
+  await change();
+  await manager.syncEnvironment();
+  await syncModels("servers", []);
+  expect(modelTasks()).toEqual([]);
+});
+
+onUnix("a kept lock that cannot be read counts as none", async () => {
+  await mkdir(PATHS.root, { recursive: true });
+  await writeFile(PATHS.wanted, JSON.stringify({ schemaVersion: 1 }));
+  await manager.syncEnvironment();
+  expect((await report()).state).toBe("waiting");
+});
+
+onUnix("repairing without a lock to install says why it cannot", async () => {
+  manager.offerLocks(from(first));
+  await manager.syncEnvironment();
+  await saveSettings({ upstreams: [] });
+  await manager.syncEnvironment();
+  expect(() => manager.repairEnvironment()).toThrow("no lock");
 });
 
 onUnix("permission withdrawn during an install stops it before it runs", async () => {
