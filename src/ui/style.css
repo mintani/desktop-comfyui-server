@@ -637,6 +637,9 @@ button.ghost.square svg {
   color: var(--card-foreground);
 }
 
+.panel[hidden] {
+  display: none;
+}
 .panel-head {
   display: flex;
   align-items: center;

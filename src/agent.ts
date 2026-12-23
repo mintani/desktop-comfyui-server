@@ -1,6 +1,7 @@
 import { Buffer } from "node:buffer";
 import { acceptState } from "./accepting";
 import { RunStoppedError, uploadImage } from "./comfy";
+import { isComfyStarting } from "./comfy-process";
 import {
   AUTO_UPDATE,
   COMFY_URL,
@@ -344,7 +345,8 @@ async function runPoll() {
       }
     }
 
-    if (isUpdating() || isSyncingModels()) lastBusy = Date.now();
+    const starting = latestStatus().comfyStatus === "unavailable" && isComfyStarting();
+    if (starting || isUpdating() || isSyncingModels()) lastBusy = Date.now();
     if (EXIT_WHEN_IDLE_MS > 0 && Date.now() - lastBusy >= EXIT_WHEN_IDLE_MS) {
       console.log(`[worker] no job for ${Math.round(EXIT_WHEN_IDLE_MS / 1000)} s — exiting`);
       process.kill(process.pid, "SIGTERM");

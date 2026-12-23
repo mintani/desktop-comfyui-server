@@ -89,6 +89,13 @@ export async function launchSpec(
   };
 }
 
+/** The environment in use, for showing. Empty when there is none. */
+export async function installedComfy(): Promise<{ command: string; dir: string }> {
+  const { current } = await readEnvState();
+  if (!current) return { command: "", dir: "" };
+  return { command: `${pythonPath(current)} main.py`, dir: envPath(current, "ComfyUI") };
+}
+
 /** How to start the environment in use. */
 export async function currentLaunchSpec(settings: Settings): Promise<LaunchSpec> {
   const { current } = await readEnvState();

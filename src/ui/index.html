@@ -392,7 +392,58 @@
         </section>
 
         <section class="page" data-page="comfyui" hidden>
+          <!-- Which ComfyUI this is about: the user's, or one installed from a
+               lock. Only the panel of the chosen one is shown below. -->
           <section class="panel">
+            <div class="panel-head">
+              <h2 data-i18n="env.title">Environment</h2>
+              <div class="segmented text" id="env-mode" role="group" data-i18n-label="env.title">
+                <button type="button" data-env-mode="own" data-i18n="env.own">Your ComfyUI</button>
+                <button type="button" data-env-mode="managed" data-i18n="env.managed">
+                  Managed
+                </button>
+              </div>
+            </div>
+            <p class="muted" id="env-help"></p>
+            <div id="env-status"></div>
+            <div class="actions" id="env-actions">
+              <button type="button" class="ghost" id="env-retry" data-i18n="env.check">
+                Check now
+              </button>
+              <button type="button" class="ghost" id="env-repair" data-i18n="env.repair">
+                Repair
+              </button>
+              <button type="button" class="ghost" id="env-rollback" data-i18n="env.rollback">
+                Roll back
+              </button>
+            </div>
+            <p class="muted" id="env-note"></p>
+          </section>
+
+          <section class="panel" id="env-settings" hidden>
+            <div class="panel-head"><h2 data-i18n="env.settings">Managed ComfyUI</h2></div>
+            <form id="env-form">
+              <label class="field">
+                <span data-i18n="env.lock">Lock file or URL (optional)</span>
+                <input type="text" id="env-lock" data-i18n-placeholder="env.lockPlaceholder" />
+              </label>
+              <label class="field">
+                <span data-i18n="env.models">Models folder (optional)</span>
+                <input type="text" id="env-models" data-i18n-placeholder="env.modelsPlaceholder" />
+              </label>
+              <label class="field">
+                <span data-i18n="env.args">Extra ComfyUI options (optional)</span>
+                <input type="text" id="env-args" placeholder="--lowvram" />
+              </label>
+              <div class="actions">
+                <button type="submit" data-i18n="comfy.save">Save</button>
+                <p class="muted" id="env-form-note"></p>
+              </div>
+            </form>
+            <p class="muted" data-i18n="env.warning"></p>
+          </section>
+
+          <section class="panel" id="own-settings">
             <div class="panel-head"><h2 data-i18n="comfy.title">ComfyUI</h2></div>
             <form id="settings-form">
               <label class="field">

@@ -16,6 +16,7 @@
     "check:ci": "oxlint && oxfmt --check",
     "check-types": "tsc --noEmit",
     "test": "bun test",
+    "test:e2e": "bun run test/e2e/environment.ts",
     "schemas": "bun run scripts/build-schemas.ts",
     "prepare": "lefthook install"
   },

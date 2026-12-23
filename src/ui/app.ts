@@ -69,7 +69,28 @@ type UpstreamView = {
   url: string;
   hostId: string;
   enabled: boolean;
+  acceptEnvironment: boolean;
   hasSecret: boolean;
+};
+
+type EnvironmentView = {
+  mode: "own" | "managed";
+  lockSource: string;
+  modelsDir: string;
+  args: string;
+  report: {
+    state: "unmanaged" | "waiting" | "updating" | "match" | "drift" | "failed";
+    current: string | null;
+    reason?: string;
+    target?: string;
+    comfyui?: string;
+    python?: string;
+    torch?: string;
+    customNodes: { name: string; commit: string }[];
+  };
+  step: "python" | "packages" | "sources" | "waiting" | "checking" | "switching" | null;
+  name: string | null;
+  canRollBack: boolean;
 };
 
 type State = {
@@ -91,6 +112,7 @@ type State = {
     command: string;
     dir: string;
   };
+  environment: EnvironmentView;
   workflows: WorkflowSummary[];
   workflowDir: string;
   activeWorkflow: string | null;
@@ -172,6 +194,21 @@ const nodes = {
   comfyDir: el<HTMLInputElement>("comfy-dir"),
   comfyCommand: el<HTMLInputElement>("comfy-command"),
   settingsNote: el("settings-note"),
+  envMode: el("env-mode"),
+  envHelp: el("env-help"),
+  envStatus: el("env-status"),
+  envActions: el("env-actions"),
+  envRetry: el<HTMLButtonElement>("env-retry"),
+  envRepair: el<HTMLButtonElement>("env-repair"),
+  envRollback: el<HTMLButtonElement>("env-rollback"),
+  envNote: el("env-note"),
+  envSettings: el("env-settings"),
+  envForm: el<HTMLFormElement>("env-form"),
+  envLock: el<HTMLInputElement>("env-lock"),
+  envModels: el<HTMLInputElement>("env-models"),
+  envArgs: el<HTMLInputElement>("env-args"),
+  envFormNote: el("env-form-note"),
+  ownSettings: el("own-settings"),
   desktopOpen: el<HTMLButtonElement>("desktop-open"),
   desktopPanel: el("desktop-panel"),
   modeOpen: el<HTMLButtonElement>("mode-open"),
@@ -427,18 +464,95 @@ function renderVitals(state: State): void {
   renderIfChanged(nodes.vitals, "vitals", chips.join(""));
 }
 
+const ENV_TONE: Record<EnvironmentView["report"]["state"], string> = {
+  unmanaged: "idle",
+  waiting: "idle",
+  updating: "run",
+  match: "ok",
+  drift: "warn",
+  failed: "bad",
+};
+
+let envDirty = false;
+
+function renderEnvironment(state: State): void {
+  const { mode, report, step, name, canRollBack } = state.environment;
+  const managed = mode === "managed";
+
+  for (const button of nodes.envMode.querySelectorAll<HTMLElement>("[data-env-mode]")) {
+    button.setAttribute("aria-pressed", String(button.dataset["envMode"] === mode));
+  }
+  nodes.envHelp.textContent = t(managed ? "env.managedHelp" : "env.ownHelp");
+  nodes.envSettings.hidden = !managed;
+  nodes.ownSettings.hidden = managed;
+  nodes.envActions.hidden = !managed;
+  nodes.envRetry.textContent = t(report.state === "failed" ? "env.retry" : "env.check");
+  nodes.envRetry.disabled = step !== null;
+  nodes.envRepair.disabled = step !== null || report.current === null;
+  nodes.envRollback.disabled = !canRollBack;
+
+  const versions: [string, string | undefined][] = [
+    ["ComfyUI", report.comfyui],
+    ["Python", report.python],
+    ["PyTorch", report.torch],
+  ];
+  const tags = versions.flatMap(([label, version]) =>
+    version ? [`<span class="tag">${label} ${esc(version)}</span>`] : [],
+  );
+  if (report.target) tags.push(`<span class="tag">${esc(report.target)}</span>`);
+  if (report.customNodes.length > 0) {
+    const list = report.customNodes.map((node) => `${node.name} ${node.commit.slice(0, 7)}`);
+    tags.push(
+      `<span class="tag" title="${esc(list.join("\n"))}">${t("env.nodes", { count: list.length })}</span>`,
+    );
+  }
+
+  const lines: string[] = [];
+  if (managed) {
+    lines.push(
+      `<div class="entry-head"><span class="state"><span class="dot ${ENV_TONE[report.state]}"></span>${t(
+        `env.state.${report.state}`,
+      )}</span>${name ? `<span class="name">${esc(name)}</span>` : ""}${
+        report.current ? `<span class="mono muted">${esc(report.current.slice(0, 12))}</span>` : ""
+      }</div>`,
+    );
+    if (step) lines.push(`<p class="muted">${t(`env.step.${step}`)}</p>`);
+    if (report.state === "waiting") lines.push(`<p class="muted">${t("env.waitingHelp")}</p>`);
+    if (report.reason) lines.push(`<p class="error">${esc(report.reason)}</p>`);
+    if (report.state === "failed" && report.current) {
+      lines.push(`<p class="muted">${t("env.keepsRunning")}</p>`);
+    }
+  }
+  if (tags.length > 0) lines.push(`<div class="slots">${tags.join("")}</div>`);
+  renderIfChanged(nodes.envStatus, "environment", lines.join(""));
+
+  if (envDirty) return;
+  nodes.envLock.value = state.environment.lockSource;
+  nodes.envModels.value = state.environment.modelsDir;
+  nodes.envArgs.value = state.environment.args;
+}
+
+async function environmentAction(action: "retry" | "repair" | "rollback"): Promise<void> {
+  const result = await post(`/api/environment/${action}`);
+  setNote(nodes.envNote, result.ok ? "" : (result.error ?? t("env.failed")), !result.ok);
+  void poll();
+}
+
 function renderComfyProcess(state: State): void {
   const { comfyProcess } = state;
+  const missing = state.environment.mode === "managed" ? "process.notInstalled" : "process.noDir";
 
   nodes.comfyPower.textContent = comfyProcess.managed ? t("comfy.stop") : t("comfy.start");
   nodes.comfyPower2.textContent = comfyProcess.managed ? t("process.stop") : t("process.start");
   nodes.comfyPower.disabled = !comfyProcess.dir;
   nodes.comfyPower2.disabled = !comfyProcess.dir;
-  nodes.comfyPower.title = comfyProcess.dir ? comfyProcess.command : t("comfy.needsDir");
+  nodes.comfyPower.title = comfyProcess.dir
+    ? comfyProcess.command
+    : t(missing === "process.noDir" ? "comfy.needsDir" : missing);
 
   const lines: string[] = [];
   if (!comfyProcess.dir) {
-    lines.push(`<p class="empty">${t("process.noDir")}</p>`);
+    lines.push(`<p class="empty">${t(missing)}</p>`);
   } else {
     lines.push(
       `<p class="meta">${esc(comfyProcess.command)}</p>`,
@@ -674,6 +788,12 @@ function renderServers(state: State): void {
           <input type="checkbox" data-field="enabled" ${row.enabled ? "checked" : ""} />
           <span>${t("servers.enabled")}</span>
         </label>
+        <label class="check">
+          <input type="checkbox" data-field="acceptEnvironment" ${
+            row.acceptEnvironment ? "checked" : ""
+          } />
+          <span>${t("servers.acceptEnvironment")}</span>
+        </label>
         ${testResultFor(row)}
       </div>`,
     )
@@ -719,6 +839,7 @@ function readServerInputs(): void {
     for (const input of entry.querySelectorAll<HTMLInputElement>("[data-field]")) {
       const field = input.dataset["field"];
       if (field === "enabled") row.enabled = input.checked;
+      else if (field === "acceptEnvironment") row.acceptEnvironment = input.checked;
       else if (field === "name") row.name = input.value;
       else if (field === "url") row.url = input.value;
       else if (field === "hostId") row.hostId = input.value;
@@ -1227,6 +1348,7 @@ function render(state: State): void {
   latestState = state;
   nodes.comfyUrl.textContent = state.comfy.url;
   renderVitals(state);
+  renderEnvironment(state);
   renderComfyProcess(state);
   renderWorkflows(state);
   syncServers(state);
@@ -1427,7 +1549,16 @@ el("server-add").addEventListener("click", () => {
   readServerInputs();
   serverRows = [
     ...(serverRows ?? []),
-    { id: "", name: "", url: "", hostId: "", enabled: true, hasSecret: false, secret: "" },
+    {
+      id: "",
+      name: "",
+      url: "",
+      hostId: "",
+      enabled: true,
+      acceptEnvironment: false,
+      hasSecret: false,
+      secret: "",
+    },
   ];
   serversDirty = true;
   if (latestState) renderServers(latestState);
@@ -1598,6 +1729,43 @@ nodes.settingsForm.addEventListener("submit", async (event) => {
   }
   settingsDirty = false;
   setNote(nodes.settingsNote, t("comfy.saved"));
+  void poll();
+});
+
+nodes.envMode.addEventListener("click", async (event) => {
+  const mode = (event.target as HTMLElement).closest<HTMLElement>("[data-env-mode]")?.dataset[
+    "envMode"
+  ];
+  if (!mode) return;
+  const result = await post("/api/environment", { mode });
+  setNote(nodes.envNote, result.ok ? "" : (result.error ?? t("comfy.saveFailed")), !result.ok);
+  void poll();
+});
+
+nodes.envRetry.addEventListener("click", () => void environmentAction("retry"));
+nodes.envRepair.addEventListener("click", () => void environmentAction("repair"));
+nodes.envRollback.addEventListener("click", () => {
+  if (confirm(t("env.rollbackConfirm"))) void environmentAction("rollback");
+});
+
+nodes.envForm.addEventListener("input", () => {
+  envDirty = true;
+});
+
+nodes.envForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  setNote(nodes.envFormNote, t("comfy.saving"));
+  const result = await post("/api/environment", {
+    lockSource: nodes.envLock.value,
+    modelsDir: nodes.envModels.value,
+    args: nodes.envArgs.value,
+  });
+  if (result.ok) envDirty = false;
+  setNote(
+    nodes.envFormNote,
+    result.ok ? t("comfy.saved") : (result.error ?? t("comfy.saveFailed")),
+    !result.ok,
+  );
   void poll();
 });
 

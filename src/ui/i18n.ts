@@ -170,6 +170,15 @@ const STRINGS = {
     ja: "古い出力を削除しました: {files} ファイル（{size}）",
   },
 
+  "notify.environment-updated": {
+    en: "ComfyUI environment updated: {name}",
+    ja: "ComfyUI の環境を更新しました: {name}",
+  },
+  "notify.environment-failed": {
+    en: "ComfyUI environment could not be updated: {name}",
+    ja: "ComfyUI の環境を更新できませんでした: {name}",
+  },
+
   "nav.label": { en: "Sections", ja: "セクション" },
   "nav.workflows": { en: "Workflows", ja: "ワークフロー" },
   "nav.comfyui": { en: "ComfyUI", ja: "ComfyUI" },
@@ -295,6 +304,65 @@ const STRINGS = {
     ja: "起動するとこのマシンでこのコマンドが実行されます。このページを開ける人は誰でも実行できるため、<code>UI_HOSTNAME</code> を変えない限り UI は 127.0.0.1 だけで待ち受けます。",
   },
 
+  // Which ComfyUI, and what a managed one is made of -------------------------
+  "env.title": { en: "Environment", ja: "環境" },
+  "env.own": { en: "Your ComfyUI", ja: "自分の ComfyUI" },
+  "env.managed": { en: "Managed", ja: "アプリが管理" },
+  "env.ownHelp": {
+    en: "Runs the ComfyUI you installed. The app does not change it.",
+    ja: "自分で入れた ComfyUI を使います。アプリは中身を変えません。",
+  },
+  "env.managedHelp": {
+    en: "The app installs and updates its own ComfyUI from a lock, the same on every machine. Yours is left alone.",
+    ja: "アプリ専用の ComfyUI を、全マシン共通のロックから入れて更新します。自分の ComfyUI には触りません。",
+  },
+  "env.settings": { en: "Managed ComfyUI", ja: "管理する ComfyUI" },
+  "env.lock": { en: "Lock file or URL (optional)", ja: "ロックのファイルか URL（任意）" },
+  "env.lockPlaceholder": { en: "from a job server", ja: "ジョブサーバーから受け取る" },
+  "env.models": { en: "Models folder (optional)", ja: "モデルのフォルダ（任意）" },
+  "env.modelsPlaceholder": {
+    en: "your ComfyUI's, or a new one",
+    ja: "自分の ComfyUI のもの。なければ新しく作成",
+  },
+  "env.args": { en: "Extra ComfyUI options (optional)", ja: "ComfyUI の追加オプション（任意）" },
+  "env.warning": {
+    en: "Custom nodes in a lock are other people's programs, and they run on this machine as you. Use locks from people you trust.",
+    ja: "ロックに入っているカスタムノードは他の人が作ったプログラムで、このマシンであなたの権限で動きます。信頼できる相手のロックだけを使ってください。",
+  },
+  "env.check": { en: "Check now", ja: "今すぐ確認" },
+  "env.retry": { en: "Try again", ja: "もう一度試す" },
+  "env.repair": { en: "Repair", ja: "修復" },
+  "env.rollback": { en: "Roll back", ja: "1つ前に戻す" },
+  "env.rollbackConfirm": {
+    en: "Go back to the previous environment? It waits for the running job, then restarts ComfyUI.",
+    ja: "1つ前の環境に戻しますか？実行中のジョブを待ってから ComfyUI を再起動します。",
+  },
+  "env.failed": { en: "that did not work", ja: "できませんでした" },
+  "env.state.unmanaged": { en: "not managed", ja: "管理していません" },
+  "env.state.waiting": { en: "waiting for a lock", ja: "ロック待ち" },
+  "env.state.updating": { en: "updating", ja: "更新中" },
+  "env.state.match": { en: "up to date", ja: "ロックと一致" },
+  "env.state.drift": { en: "changed", ja: "ずれあり" },
+  "env.state.failed": { en: "update failed", ja: "更新失敗" },
+  "env.waitingHelp": {
+    en: "Name a lock below, or tick “Accept its ComfyUI environment” for a server on the Servers page.",
+    ja: "下でロックを指定するか、サーバーページで「ComfyUI の環境を受け取る」にチェックを入れてください。",
+  },
+  "env.keepsRunning": {
+    en: "The environment from before is still in use.",
+    ja: "前の環境をそのまま使っています。",
+  },
+  "env.step.python": { en: "installing Python", ja: "Python を入れています" },
+  "env.step.packages": { en: "installing packages", ja: "パッケージを入れています" },
+  "env.step.sources": {
+    en: "downloading ComfyUI and custom nodes",
+    ja: "ComfyUI とカスタムノードを取得しています",
+  },
+  "env.step.waiting": { en: "waiting for the running job", ja: "実行中のジョブを待っています" },
+  "env.step.checking": { en: "checking that it works", ja: "動くか確かめています" },
+  "env.step.switching": { en: "switching", ja: "切り替えています" },
+  "env.nodes": { en: "{count} custom nodes", ja: "カスタムノード {count} 個" },
+
   "comfy.start": { en: "Start ComfyUI", ja: "ComfyUI を起動" },
   "comfy.stop": { en: "Stop ComfyUI", ja: "ComfyUI を停止" },
   "comfy.needsDir": {
@@ -309,6 +377,10 @@ const STRINGS = {
   "process.noDir": {
     en: "No ComfyUI directory set. Fill it in above.",
     ja: "ComfyUI のディレクトリが未設定です。上の欄に入力してください。",
+  },
+  "process.notInstalled": {
+    en: "The managed ComfyUI is not installed yet.",
+    ja: "管理する ComfyUI はまだ入っていません。",
   },
   "process.startedAt": { en: "started {time} · pid {pid}", ja: "{time} に起動 · pid {pid}" },
   "process.foreign": { en: "not started from here", ja: "ここからは起動していません" },
@@ -388,6 +460,10 @@ const STRINGS = {
   "servers.enabled": {
     en: "Claim jobs from this server",
     ja: "このサーバーの仕事を受け取る",
+  },
+  "servers.acceptEnvironment": {
+    en: "Accept its ComfyUI environment — installs the ComfyUI and custom nodes this server chooses",
+    ja: "ComfyUI の環境を受け取る（このサーバーが選んだ ComfyUI とカスタムノードを入れます）",
   },
   "servers.higher": { en: "Higher priority", ja: "優先順位を上げる" },
   "servers.lower": { en: "Lower priority", ja: "優先順位を下げる" },

@@ -20,7 +20,8 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { splitCommand } from "./command";
-import { currentLaunchSpec } from "./env/launch";
+import { COMFY_READY_TIMEOUT_MS } from "./config";
+import { currentLaunchSpec, installedComfy } from "./env/launch";
 import { pushEvent } from "./events";
 import { loadSettings } from "./settings";
 import type { LaunchSpec } from "./env/launch";
@@ -123,6 +124,11 @@ export function isComfyOurs(): boolean {
   return child !== null;
 }
 
+/** True while a ComfyUI started here may still be on its way up. */
+export function isComfyStarting(): boolean {
+  return startedAt !== null && Date.now() - startedAt < COMFY_READY_TIMEOUT_MS;
+}
+
 /** Why the ComfyUI started here is not coming up, or `null` while it still may. */
 export function comfyGaveUp(): string | null {
   return child || restartTimer ? null : (lastError ?? "ComfyUI was stopped");
@@ -130,15 +136,21 @@ export function comfyGaveUp(): string | null {
 
 export async function comfyProcessState(): Promise<ComfyProcessState> {
   const settings = await loadSettings();
-  const managed = settings.environment.mode === "managed";
+  const { command, dir } =
+    settings.environment.mode === "managed"
+      ? await installedComfy()
+      : {
+          command: resolveCommand(settings.comfyDir, settings.comfyCommand).join(" "),
+          dir: settings.comfyDir,
+        };
   return {
     managed: child !== null,
     pid: child?.pid ?? null,
     startedAt,
     error: lastError,
     log: [...log],
-    command: managed ? "" : resolveCommand(settings.comfyDir, settings.comfyCommand).join(" "),
-    dir: settings.comfyDir,
+    command,
+    dir,
   };
 }
 
