@@ -24,6 +24,23 @@ export type UpstreamConfig = {
   hostId: string;
   secret: string;
   enabled: boolean;
+  /**
+   * Install the ComfyUI environment this server hands out. That runs code of the
+   * server's choosing on this machine, so it is off until someone says so.
+   */
+  acceptEnvironment: boolean;
+};
+
+/** Which ComfyUI this app runs, and what it needs to know to run its own. */
+export type EnvironmentSettings = {
+  /** `own` is the ComfyUI in `comfyDir`, `managed` one installed from a lock. */
+  mode: "own" | "managed";
+  /** A lock file's path or URL. Empty means: take it from a job server. */
+  lockSource: string;
+  /** Models folder to use. Empty means `comfyDir`'s, or a new one without it. */
+  modelsDir: string;
+  /** Extra ComfyUI options for this machine, like `--lowvram`. */
+  args: string;
 };
 
 /**
@@ -74,6 +91,7 @@ export type Settings = {
   comfyDir: string;
   /** What to run inside that directory. Empty means "work it out". */
   comfyCommand: string;
+  environment: EnvironmentSettings;
   /** Priority order: the first enabled entry is asked for work first. */
   upstreams: UpstreamConfig[];
   /**
@@ -109,6 +127,7 @@ const EMPTY: Settings = {
   activeWorkflow: null,
   comfyDir: "",
   comfyCommand: "",
+  environment: { mode: "own", lockSource: "", modelsDir: "", args: "" },
   upstreams: [],
   mode: "accepting",
   schedule: EMPTY_SCHEDULE,
@@ -159,6 +178,7 @@ function upstreamsFromEnv(): UpstreamConfig[] {
       hostId,
       secret,
       enabled: true,
+      acceptEnvironment: process.env[`SERVER_${i}_ACCEPT_ENVIRONMENT`] === "true",
     });
   }
 
@@ -225,6 +245,17 @@ export function runLimits(settings: Settings): RunLimits {
   };
 }
 
+function normaliseEnvironment(raw: unknown): EnvironmentSettings {
+  const value = (raw ?? {}) as Partial<EnvironmentSettings>;
+  const mode = value.mode ?? (process.env["COMFY_MANAGED"] === "true" ? "managed" : "own");
+  return {
+    mode: mode === "managed" ? "managed" : "own",
+    lockSource: value.lockSource ?? process.env["COMFY_ENV_LOCK"] ?? "",
+    modelsDir: value.modelsDir ?? "",
+    args: value.args ?? process.env["COMFY_ARGS"] ?? "",
+  };
+}
+
 function normaliseDesktop(raw: unknown): DesktopSettings {
   const value = (raw ?? {}) as Partial<DesktopSettings>;
   return {
@@ -241,9 +272,14 @@ function normalise(raw: unknown): Settings {
     activeWorkflow: value.activeWorkflow ?? process.env["WORKFLOW"] ?? null,
     comfyDir: value.comfyDir ?? process.env["COMFY_DIR"] ?? "",
     comfyCommand: value.comfyCommand ?? process.env["COMFY_COMMAND"] ?? "",
+    environment: normaliseEnvironment(value.environment),
     // An empty stored array is a real choice ("I removed them all"), so only a
     // missing key falls back to the environment.
-    upstreams: upstreams ?? upstreamsFromEnv(),
+    upstreams:
+      upstreams?.map((server) => ({
+        ...server,
+        acceptEnvironment: server.acceptEnvironment === true,
+      })) ?? upstreamsFromEnv(),
     mode: normaliseMode(value),
     schedule: normaliseSchedule(value.schedule),
     pauseUntil: typeof value.pauseUntil === "number" ? value.pauseUntil : null,

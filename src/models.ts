@@ -1,7 +1,10 @@
 import { mkdir, rename, rm, stat } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
+import { modelsDirFor } from "./comfy-dirs";
+import { lockId, parseLock } from "./env/schema";
 import { loadSettings } from "./settings";
 import { isPrivateHost, readJson } from "./upstream";
+import type { Lock } from "./env/schema";
 import type { UpstreamServer } from "./upstream";
 
 /**
@@ -14,9 +17,8 @@ import type { UpstreamServer } from "./upstream";
  * that hold everything the preset needs, so a missing model never turns into
  * a failed run.
  *
- * The models directory comes from the ComfyUI directory in settings
- * (`<comfyDir>/models`), or `COMFY_MODELS_DIR` when set. With neither, sync
- * stays off and everything else works as before.
+ * `comfy-dirs.ts` says which directory that is. Without one, sync stays off
+ * and everything else works as before.
  */
 
 /** Verified-hash ledger, so a restart does not re-hash tens of gigabytes. */
@@ -30,16 +32,23 @@ export type ManifestModel = {
   dest: string;
 };
 
-export type Manifest = {
-  presets: Array<{ id: string; name: string; models: ManifestModel[] }>;
+/** What a preset needs besides its models. */
+export type PresetNeeds = { environment: boolean; nodes: string[] };
+
+/** The environment a server wants its machines to run. */
+export type OfferedEnvironment = {
+  /** Every job from this server needs it. */
+  required: boolean;
+  lockId: string | null;
+  lock: Lock | null;
+  /** Why the lock cannot be used. */
+  error?: string;
 };
 
-async function modelsDir(): Promise<string> {
-  const override = process.env.COMFY_MODELS_DIR;
-  if (override) return resolve(override);
-  const settings = await loadSettings();
-  return settings.comfyDir ? join(settings.comfyDir, "models") : "";
-}
+export type Manifest = {
+  presets: Array<{ id: string; name: string; models: ManifestModel[]; needs?: PresetNeeds }>;
+  environment?: OfferedEnvironment;
+};
 
 /** "dest/filename" — the key readiness is reported and judged by. */
 function keyOf(model: ManifestModel): string {
@@ -93,8 +102,31 @@ function isManifestModel(value: unknown, server: UpstreamServer): value is Manif
   );
 }
 
-/** A manifest is a list of files; anything past this is not one. */
-const MANIFEST_LIMIT = 1024 * 1024;
+/** A list of files and one lock; anything past this is neither. */
+const MANIFEST_LIMIT = 4 * 1024 * 1024;
+
+function toNeeds(value: unknown): PresetNeeds | undefined {
+  if (typeof value !== "object" || value === null) return undefined;
+  const { environment, nodes } = value as Record<string, unknown>;
+  return {
+    environment: environment === true,
+    nodes: Array.isArray(nodes)
+      ? nodes.filter((node): node is string => typeof node === "string")
+      : [],
+  };
+}
+
+function toOffer(value: unknown): OfferedEnvironment | undefined {
+  if (typeof value !== "object" || value === null) return undefined;
+  const { required, lock: raw } = value as Record<string, unknown>;
+  try {
+    const lock = parseLock(raw);
+    return { required: required === true, lockId: lockId(lock), lock };
+  } catch (err) {
+    const error = err instanceof Error ? err.message : String(err);
+    return { required: required === true, lockId: null, lock: null, error };
+  }
+}
 
 export async function fetchManifest(server: UpstreamServer): Promise<Manifest | null> {
   try {
@@ -112,7 +144,10 @@ export async function fetchManifest(server: UpstreamServer): Promise<Manifest | 
       }
       return null;
     }
-    const body = (await readJson(res, MANIFEST_LIMIT)) as { presets?: unknown };
+    const body = (await readJson(res, MANIFEST_LIMIT)) as {
+      presets?: unknown;
+      environment?: unknown;
+    };
     if (!Array.isArray(body.presets)) return null;
     const presets = body.presets.flatMap((preset) => {
       if (typeof preset !== "object" || preset === null) return [];
@@ -121,9 +156,9 @@ export async function fetchManifest(server: UpstreamServer): Promise<Manifest | 
       const models = Array.isArray(p.models)
         ? p.models.filter((model): model is ManifestModel => isManifestModel(model, server))
         : [];
-      return [{ id: p.id, name: p.name, models }];
+      return [{ id: p.id, name: p.name, models, needs: toNeeds(p.requires) }];
     });
-    return { presets };
+    return { presets, environment: toOffer(body.environment) };
   } catch (err) {
     console.error(
       `[models] ${server.name} manifest error:`,
@@ -182,12 +217,15 @@ async function hashFile(path: string): Promise<string> {
 
 /** Keys of models held and verified. The heartbeat sends this as-is. */
 const ready = new Set<string>();
+/** The directory `ready` is about. */
+let readyDir = "";
 
 export function getReadyModels(): string[] {
   return [...ready].sort();
 }
 
-let syncing = false;
+let syncing = Promise.resolve();
+let waiting = 0;
 let warnedNoDir = false;
 
 /**
@@ -245,15 +283,33 @@ async function downloadModel(model: ManifestModel, target: string): Promise<void
   await rename(tmp, target);
 }
 
+/** True while models are being checked or downloaded. */
+export function isSyncingModels(): boolean {
+  return waiting > 0;
+}
+
+/** Runs one after another: two at once could write the same file. */
+export function syncModels(manifests: Manifest[]): Promise<void> {
+  waiting += 1;
+  syncing = syncing
+    .then(() => syncNow(manifests))
+    .catch((err: unknown) => {
+      console.error("[models] sync failed:", err instanceof Error ? err.message : err);
+    })
+    .finally(() => {
+      waiting -= 1;
+    });
+  return syncing;
+}
+
 /**
  * Brings the local models into line with the manifests, one file at a time.
  * Sequential on purpose: the sources hand out multi-gigabyte files, and
  * parallel downloads only make failures harder to attribute. One failure
  * does not stop the rest.
  */
-export async function syncModels(manifests: Manifest[]): Promise<void> {
-  if (syncing) return;
-  const dir = await modelsDir();
+async function syncNow(manifests: Manifest[]): Promise<void> {
+  const dir = modelsDirFor(await loadSettings());
   if (!dir) {
     if (!warnedNoDir) {
       warnedNoDir = true;
@@ -261,80 +317,79 @@ export async function syncModels(manifests: Manifest[]): Promise<void> {
     }
     return;
   }
-  syncing = true;
-  try {
-    // Merge manifests from every upstream. On a key collision with a different
-    // hash the first one wins — one path can only hold one file.
-    const wanted = new Map<string, ManifestModel>();
-    for (const manifest of manifests) {
-      for (const preset of manifest.presets) {
-        for (const model of preset.models) {
-          const key = keyOf(model);
-          const existing = wanted.get(key);
-          if (existing && existing.sha256 !== model.sha256) {
-            console.error(`[models] conflicting sha256 for ${key} — keeping the first one seen`);
-            continue;
-          }
-          wanted.set(key, model);
+  if (dir !== readyDir) {
+    ready.clear();
+    readyDir = dir;
+  }
+  // Merge manifests from every upstream. On a key collision with a different
+  // hash the first one wins — one path can only hold one file.
+  const wanted = new Map<string, ManifestModel>();
+  for (const manifest of manifests) {
+    for (const preset of manifest.presets) {
+      for (const model of preset.models) {
+        const key = keyOf(model);
+        const existing = wanted.get(key);
+        if (existing && existing.sha256 !== model.sha256) {
+          console.error(`[models] conflicting sha256 for ${key} — keeping the first one seen`);
+          continue;
         }
+        wanted.set(key, model);
       }
     }
-    if (wanted.size === 0) return;
+  }
+  if (wanted.size === 0) return;
 
-    const state = await loadState(dir);
+  const state = await loadState(dir);
 
-    for (const [key, model] of wanted) {
-      if (ready.has(key)) continue;
-      const destDir = join(dir, model.dest);
-      const target = join(destDir, model.filename);
-      try {
-        await mkdir(destDir, { recursive: true });
+  for (const [key, model] of wanted) {
+    if (ready.has(key)) continue;
+    const destDir = join(dir, model.dest);
+    const target = join(destDir, model.filename);
+    try {
+      await mkdir(destDir, { recursive: true });
 
-        const existing = await stat(target).catch(() => null);
-        if (existing) {
-          const noted = state[key];
-          // Size, noted hash and mtime all line up: nothing to re-read.
-          if (
-            existing.size === model.sizeBytes &&
-            noted?.sha256 === model.sha256 &&
-            noted.mtimeMs === existing.mtimeMs
-          ) {
+      const existing = await stat(target).catch(() => null);
+      if (existing) {
+        const noted = state[key];
+        // Size, noted hash and mtime all line up: nothing to re-read.
+        if (
+          existing.size === model.sizeBytes &&
+          noted?.sha256 === model.sha256 &&
+          noted.mtimeMs === existing.mtimeMs
+        ) {
+          ready.add(key);
+          continue;
+        }
+        // Right size but no (or stale) note: hash it once and record it.
+        if (existing.size === model.sizeBytes) {
+          console.log(`[models] verifying ${key} (${existing.size} bytes)`);
+          const digest = await hashFile(target);
+          if (digest === model.sha256) {
+            state[key] = { sha256: digest, mtimeMs: existing.mtimeMs };
+            await saveState(dir, state);
             ready.add(key);
             continue;
           }
-          // Right size but no (or stale) note: hash it once and record it.
-          if (existing.size === model.sizeBytes) {
-            console.log(`[models] verifying ${key} (${existing.size} bytes)`);
-            const digest = await hashFile(target);
-            if (digest === model.sha256) {
-              state[key] = { sha256: digest, mtimeMs: existing.mtimeMs };
-              await saveState(dir, state);
-              ready.add(key);
-              continue;
-            }
-            console.error(`[models] ${key} hash mismatch — re-downloading`);
-          } else {
-            console.error(
-              `[models] ${key} size mismatch (${existing.size} != ${model.sizeBytes}) — re-downloading`,
-            );
-          }
-          await rm(target, { force: true });
-          delete state[key];
+          console.error(`[models] ${key} hash mismatch — re-downloading`);
+        } else {
+          console.error(
+            `[models] ${key} size mismatch (${existing.size} != ${model.sizeBytes}) — re-downloading`,
+          );
         }
-
-        console.log(`[models] downloading ${key} (${model.sizeBytes} bytes)`);
-        await downloadModel(model, target);
-        const downloaded = await stat(target);
-        state[key] = { sha256: model.sha256, mtimeMs: downloaded.mtimeMs };
-        await saveState(dir, state);
-        ready.add(key);
-        console.log(`[models] ${key} ready`);
-      } catch (err) {
-        console.error(`[models] ${key} failed:`, err instanceof Error ? err.message : err);
+        await rm(target, { force: true });
+        delete state[key];
       }
+
+      console.log(`[models] downloading ${key} (${model.sizeBytes} bytes)`);
+      await downloadModel(model, target);
+      const downloaded = await stat(target);
+      state[key] = { sha256: model.sha256, mtimeMs: downloaded.mtimeMs };
+      await saveState(dir, state);
+      ready.add(key);
+      console.log(`[models] ${key} ready`);
+    } catch (err) {
+      console.error(`[models] ${key} failed:`, err instanceof Error ? err.message : err);
     }
-  } finally {
-    syncing = false;
   }
 }
 

@@ -19,8 +19,12 @@
 
 import { existsSync } from "node:fs";
 import { join } from "node:path";
+import { splitCommand } from "./command";
+import { currentLaunchSpec } from "./env/launch";
 import { pushEvent } from "./events";
 import { loadSettings } from "./settings";
+import type { LaunchSpec } from "./env/launch";
+import type { Settings } from "./settings";
 
 export type ComfyProcessState = {
   /** True while this process holds a live ComfyUI child. */
@@ -70,15 +74,6 @@ function note(line: string): void {
 }
 
 /**
- * Split a command the user typed. Spaces separate arguments, but a quoted run
- * of them does not — on Windows the interpreter usually lives under a path with
- * a space in it, so this is not an edge case there.
- */
-function splitCommand(text: string): string[] {
-  return [...text.matchAll(/"([^"]*)"|(\S+)/g)].map((match) => match[1] ?? match[2] ?? "");
-}
-
-/**
  * What to run in the ComfyUI directory. A checkout usually has a virtualenv
  * beside `main.py`, and using its interpreter is what people mean by "start
  * ComfyUI" — falling back to a bare `python` would pick the wrong packages.
@@ -108,15 +103,41 @@ export function resolveCommand(dir: string, override: string): string[] {
   return [python, "main.py"];
 }
 
+/** What Start runs, or the reason there is nothing to run. */
+async function resolveLaunch(settings: Settings): Promise<LaunchSpec> {
+  if (settings.environment.mode === "managed") return currentLaunchSpec(settings);
+
+  if (!settings.comfyDir) {
+    throw new Error("set the ComfyUI directory on the ComfyUI page first");
+  }
+  if (!existsSync(settings.comfyDir)) {
+    throw new Error(`no such directory: ${settings.comfyDir}`);
+  }
+  const command = resolveCommand(settings.comfyDir, settings.comfyCommand);
+  if (command.length === 0) throw new Error("nothing to run — set a start command");
+  return { command, cwd: settings.comfyDir };
+}
+
+/** True while a ComfyUI started here is running. */
+export function isComfyOurs(): boolean {
+  return child !== null;
+}
+
+/** Why the ComfyUI started here is not coming up, or `null` while it still may. */
+export function comfyGaveUp(): string | null {
+  return child || restartTimer ? null : (lastError ?? "ComfyUI was stopped");
+}
+
 export async function comfyProcessState(): Promise<ComfyProcessState> {
   const settings = await loadSettings();
+  const managed = settings.environment.mode === "managed";
   return {
     managed: child !== null,
     pid: child?.pid ?? null,
     startedAt,
     error: lastError,
     log: [...log],
-    command: resolveCommand(settings.comfyDir, settings.comfyCommand).join(" "),
+    command: managed ? "" : resolveCommand(settings.comfyDir, settings.comfyCommand).join(" "),
     dir: settings.comfyDir,
   };
 }
@@ -124,29 +145,21 @@ export async function comfyProcessState(): Promise<ComfyProcessState> {
 export async function startComfy(): Promise<void> {
   if (child) throw new Error("ComfyUI is already running here");
 
-  const settings = await loadSettings();
-  if (!settings.comfyDir) {
-    throw new Error("set the ComfyUI directory on the ComfyUI page first");
-  }
-  if (!existsSync(settings.comfyDir)) {
-    throw new Error(`no such directory: ${settings.comfyDir}`);
-  }
-
-  const command = resolveCommand(settings.comfyDir, settings.comfyCommand);
-  if (command.length === 0) throw new Error("nothing to run — set a start command");
+  const spec = await resolveLaunch(await loadSettings());
 
   log.length = 0;
   lastError = null;
   fastFails = 0;
   wanted = true;
-  launch(command, settings.comfyDir);
+  launch(spec);
 }
 
-function launch(command: string[], dir: string): void {
+function launch({ command, cwd, env }: LaunchSpec): void {
   note(`$ ${command.join(" ")}`);
 
   const spawned = Bun.spawn(command, {
-    cwd: dir,
+    cwd,
+    env: env ?? process.env,
     stdout: "pipe",
     stderr: "pipe",
     onExit(_proc, exitCode, signalCode) {
@@ -204,16 +217,13 @@ async function restart(): Promise<void> {
   // Someone pressed Stop during the delay, or Start beat the timer to it.
   if (!wanted || child) return;
 
-  const settings = await loadSettings();
-  const command = resolveCommand(settings.comfyDir, settings.comfyCommand);
-  if (!settings.comfyDir || !existsSync(settings.comfyDir) || command.length === 0) {
+  try {
+    launch(await resolveLaunch(await loadSettings()));
+  } catch (err) {
     wanted = false;
-    lastError = "cannot restart ComfyUI — the directory or command is gone";
+    lastError = `cannot restart ComfyUI — ${err instanceof Error ? err.message : err}`;
     note(`— ${lastError}`);
-    return;
   }
-
-  launch(command, settings.comfyDir);
 }
 
 async function drain(stream: ReadableStream<Uint8Array> | number | undefined): Promise<void> {

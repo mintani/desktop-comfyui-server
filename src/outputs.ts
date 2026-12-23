@@ -12,9 +12,9 @@
  * walked at that pace.
  */
 
-import { existsSync } from "node:fs";
 import { readdir, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
+import { outputDirFor } from "./comfy-dirs";
 import { pushEvent } from "./events";
 import { loadSettings } from "./settings";
 
@@ -29,18 +29,6 @@ export type OutputsSnapshot = {
 };
 
 let snapshot: OutputsSnapshot | null = null;
-
-/**
- * Where ComfyUI writes its outputs, mirroring how `resolveCommand` reads the
- * directory: the portable bundle keeps ComfyUI one level down.
- */
-export function outputDirFor(comfyDir: string): string | null {
-  if (!comfyDir) return null;
-  const portable = join(comfyDir, "ComfyUI", "output");
-  if (existsSync(portable)) return portable;
-  const plain = join(comfyDir, "output");
-  return existsSync(plain) ? plain : null;
-}
 
 async function walk(
   dir: string,
@@ -63,7 +51,7 @@ export function outputsSnapshot(): OutputsSnapshot | null {
 }
 
 export async function rescanOutputs(): Promise<OutputsSnapshot | null> {
-  const dir = outputDirFor((await loadSettings()).comfyDir);
+  const dir = outputDirFor(await loadSettings());
   if (!dir) {
     snapshot = null;
     return null;
@@ -94,7 +82,7 @@ export function formatBytes(bytes: number): string {
 export async function trimOutputs(
   days: number,
 ): Promise<{ removedFiles: number; removedBytes: number }> {
-  const dir = outputDirFor((await loadSettings()).comfyDir);
+  const dir = outputDirFor(await loadSettings());
   if (!dir) throw new Error("no output folder found — set the ComfyUI directory first");
 
   const cutoff = Date.now() - days * DAY_MS;
@@ -123,7 +111,7 @@ export async function trimOutputs(
 async function sweep(): Promise<void> {
   const settings = await loadSettings();
 
-  if (settings.outputCleanupDays > 0 && outputDirFor(settings.comfyDir)) {
+  if (settings.outputCleanupDays > 0 && outputDirFor(settings)) {
     const { removedFiles, removedBytes } = await trimOutputs(settings.outputCleanupDays);
     if (removedFiles > 0) {
       console.log(`[outputs] removed ${removedFiles} file(s), ${formatBytes(removedBytes)}`);

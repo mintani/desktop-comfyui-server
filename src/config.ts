@@ -26,6 +26,29 @@ export const JOBS_FILE = join(DATA_DIR, ".jobs.json");
 
 export const COMFY_URL = (process.env.COMFY_URL ?? "http://localhost:8188").replace(/\/$/, "");
 
+/**
+ * Where a ComfyUI installed by this app lives. Separate from {@link DATA_DIR}
+ * so a container can keep the environment in its image and the state on a volume.
+ */
+export const COMFY_ENV_DIR = process.env.COMFY_ENV_DIR
+  ? resolve(process.env.COMFY_ENV_DIR)
+  : join(DATA_DIR, "comfy");
+
+/** The PyTorch build to install (`cpu`, `cu130`). Empty means: ask the GPU driver. */
+export const COMFY_ACCELERATOR = process.env.COMFY_ACCELERATOR ?? "";
+
+/** Start ComfyUI with this server, for machines nobody sits at. */
+export const COMFY_AUTOSTART = (process.env.COMFY_AUTOSTART ?? "false") !== "false";
+
+/** How long a ComfyUI may take to answer after it is started. */
+export const COMFY_READY_TIMEOUT_MS = Number(process.env.COMFY_READY_TIMEOUT_MS ?? "600000");
+
+/**
+ * Exit once no job has come for this long. For machines billed by the second,
+ * where something else starts the process again when there is work. 0 is never.
+ */
+export const EXIT_WHEN_IDLE_MS = Number(process.env.EXIT_WHEN_IDLE_MS ?? "0");
+
 export const UI_ENABLED = (process.env.UI_ENABLED ?? "true") !== "false";
 
 /**

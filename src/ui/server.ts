@@ -1,7 +1,7 @@
 import { MAX_PAUSE_MINUTES, acceptState, isTimeOfDay, pauseUntil } from "../accepting";
 import { agentSnapshot, applyUpstreamChange } from "../agent";
 import { interrupt, viewUrl } from "../comfy";
-import { comfyProcessState, startComfy, stopComfy } from "../comfy-process";
+import { comfyProcessState, isComfyOurs, startComfy, stopComfy } from "../comfy-process";
 import {
   COMFY_URL,
   JOB_STALL_MS,
@@ -11,6 +11,13 @@ import {
   UI_TOKEN,
   WORKFLOW_DIR,
 } from "../config";
+import {
+  environmentSnapshot,
+  repairEnvironment,
+  requestRollBack,
+  retryEnvironment,
+  syncEnvironment,
+} from "../env/manager";
 import { listEvents } from "../events";
 import { clearFinishedJobs, listJobs, removeJob } from "../jobs";
 import { outputsSnapshot, rescanOutputs, trimOutputs } from "../outputs";
@@ -38,7 +45,13 @@ import { claimLinkCode, normaliseUpstreamUrl, testUpstream } from "../upstream";
 import { checkWorkflow } from "../validate";
 import { authorise, sessionCookie } from "./guard";
 import index from "./index.html";
-import type { AcceptSchedule, RunMode, Settings, UpstreamConfig } from "../settings";
+import type {
+  AcceptSchedule,
+  EnvironmentSettings,
+  RunMode,
+  Settings,
+  UpstreamConfig,
+} from "../settings";
 
 function message(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
@@ -69,6 +82,7 @@ async function handleState(): Promise<Response> {
   return Response.json({
     comfy: { url: COMFY_URL, ...latestStatus() },
     comfyProcess: await comfyProcessState(),
+    environment: await environmentSnapshot(),
     workflows: await listWorkflows(),
     workflowDir: WORKFLOW_DIR,
     activeWorkflow: await activeWorkflowName(),
@@ -186,6 +200,9 @@ async function handleUpstreamsSave(req: Request): Promise<Response> {
         hostId,
         secret,
         enabled: input.enabled ?? previous?.enabled ?? true,
+        // Permission was given to the server at the old address, not to this one.
+        acceptEnvironment:
+          input.acceptEnvironment ?? (previous?.url === url && previous.acceptEnvironment),
       };
     });
 
@@ -267,6 +284,7 @@ async function handleLink(req: Request): Promise<Response> {
             hostId: linked.hostId,
             secret: linked.hostSecret,
             enabled: true,
+            acceptEnvironment: false,
           },
         ];
 
@@ -314,6 +332,52 @@ async function handleSettingsSave(req: Request): Promise<Response> {
     return Response.json({ settings: publicSettings(saved) });
   } catch (err) {
     return fail(err);
+  }
+}
+
+/** Which ComfyUI to run and where a managed one comes from. Field by field. */
+async function handleEnvironmentSave(req: Request): Promise<Response> {
+  try {
+    const body = (await req.json()) as Partial<EnvironmentSettings>;
+    const { environment: current } = await loadSettings();
+
+    const mode = body.mode ?? current.mode;
+    if (mode !== "own" && mode !== "managed") return fail('mode must be "own" or "managed"');
+    if (mode !== current.mode && isComfyOurs()) {
+      return fail("stop ComfyUI before changing which one is used", 409);
+    }
+    for (const field of ["lockSource", "modelsDir", "args"] as const) {
+      if (body[field] !== undefined && typeof body[field] !== "string") {
+        return fail(`${field} must be text`);
+      }
+    }
+
+    const saved = await saveSettings({
+      environment: {
+        mode,
+        lockSource: (body.lockSource ?? current.lockSource).trim(),
+        modelsDir: (body.modelsDir ?? current.modelsDir).trim(),
+        args: (body.args ?? current.args).trim(),
+      },
+    });
+    void syncEnvironment();
+    void rescanOutputs();
+    return Response.json({ environment: saved.environment });
+  } catch (err) {
+    return fail(err);
+  }
+}
+
+/** Installing takes minutes, so these start the work and the state shows it. */
+async function handleEnvironmentAction(action: () => void | Promise<void>): Promise<Response> {
+  try {
+    if ((await loadSettings()).environment.mode !== "managed") {
+      return fail("ComfyUI is not managed by this app", 409);
+    }
+    await action();
+    return Response.json({ ok: true });
+  } catch (err) {
+    return fail(err, 409);
   }
 }
 
@@ -605,6 +669,16 @@ export function startUi() {
       "/api/link": { POST: guarded(handleLink) },
 
       "/api/settings": { POST: guarded(handleSettingsSave) },
+      "/api/environment": { POST: guarded(handleEnvironmentSave) },
+      "/api/environment/retry": {
+        POST: guarded(() => handleEnvironmentAction(retryEnvironment)),
+      },
+      "/api/environment/repair": {
+        POST: guarded(() => handleEnvironmentAction(repairEnvironment)),
+      },
+      "/api/environment/rollback": {
+        POST: guarded(() => handleEnvironmentAction(requestRollBack)),
+      },
       "/api/outputs/trim": { POST: guarded(handleOutputsTrim) },
       "/api/mode": { POST: guarded(handleMode) },
       "/api/accept/pause": { POST: guarded(handlePause) },

@@ -4,6 +4,7 @@ import { RunStoppedError, uploadImage } from "./comfy";
 import {
   AUTO_UPDATE,
   COMFY_URL,
+  EXIT_WHEN_IDLE_MS,
   HEARTBEAT_INTERVAL_MS,
   JOB_RETRIES,
   MODEL_SYNC_INTERVAL_MS,
@@ -11,6 +12,8 @@ import {
   RETRY_DELAY_MS,
   UPDATE_CHECK_INTERVAL_MS,
 } from "./config";
+import { beginWork, endWork } from "./env/gate";
+import { claimBlock, environmentReport, isUpdating, offerLocks } from "./env/manager";
 import { pushEvent } from "./events";
 import { completeJob, failJob, markQueued, noteAttempt, startJob } from "./jobs";
 import { latestStatus, refreshStatus } from "./status";
@@ -19,13 +22,21 @@ import { loadSettings } from "./settings";
 import {
   activeUpstreams,
   claimJob,
+  releaseJob,
   reportComplete,
   reportFailure,
   sendHeartbeat,
   uploadResult,
 } from "./upstream";
-import { fetchManifest, getReadyModels, reportObjectInfo, syncModels } from "./models";
+import {
+  fetchManifest,
+  getReadyModels,
+  isSyncingModels,
+  reportObjectInfo,
+  syncModels,
+} from "./models";
 import { activeWorkflowName, runServerWorkflow, runWorkflow } from "./workflow";
+import type { Manifest } from "./models";
 import type { UpstreamServer } from "./upstream";
 import type { RunResult } from "./workflow";
 import type { ClaimedJob, SourceImage } from "./types";
@@ -38,11 +49,24 @@ type HeartbeatState = {
 
 let upstreams: UpstreamServer[] = [];
 const heartbeats = new Map<string, HeartbeatState>();
+/** What each server last published; `null` when it has nothing or did not answer. */
+const manifests = new Map<string, Manifest | null>();
+/** What each server was last told it must not hand out here. */
+const reportedBlocks = new Map<string, string>();
+/** Why nothing is claimed from a server, so the log says it once. */
+const claimBlocks = new Map<string, string | null>();
+/** The job being worked on, for handing it back when the machine goes away. */
+let inFlight: { server: UpstreamServer; jobId: string } | null = null;
 let running = false;
 /** True while `pollLoop` is between its start and its `finally`. */
 let loopActive = false;
 let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
 let modelSyncTimer: ReturnType<typeof setInterval> | null = null;
+
+/** Two rows may share a URL or a name; a host on a server is only ever one. */
+function serverKey(server: UpstreamServer): string {
+  return `${server.url} ${server.hostId}`;
+}
 
 /** Upstream view for the UI. Secrets are deliberately not included. */
 export function agentSnapshot() {
@@ -107,22 +131,29 @@ async function uploadInputs(jobId: string, images: SourceImage[]): Promise<strin
 }
 
 async function sendHeartbeats() {
-  const status = await refreshStatus();
-  // Which preset models this host holds, verified. The server assigns preset
-  // jobs only to hosts whose set covers the preset.
-  const payload = { ...status, readyModels: getReadyModels() };
+  const { versions: _versions, ...status } = await refreshStatus();
 
   await Promise.all(
     upstreams.map(async (server) => {
       // What the last beat said, so only a change of state is announced.
       const was = heartbeats.get(server.name)?.ok;
 
-      const ack = await sendHeartbeat(server, payload);
+      const environment = await environmentReport(manifests.get(serverKey(server)));
+      const ack = await sendHeartbeat(server, {
+        ...status,
+        // Which preset models this host holds, verified. The server assigns
+        // preset jobs only to hosts whose set covers the preset.
+        readyModels: getReadyModels(),
+        environment,
+        currentJob:
+          inFlight && serverKey(inFlight.server) === serverKey(server) ? inFlight.jobId : null,
+      });
       if (!ack) {
         heartbeats.set(server.name, { ok: false, at: Date.now() });
         if (was !== false) pushEvent("upstream-down", { server: server.name });
         return;
       }
+      reportedBlocks.set(serverKey(server), JSON.stringify(environment.blockedPresets));
       heartbeats.set(server.name, { ok: true, at: Date.now(), pendingJobs: ack.pendingJobs });
       if (was === false) pushEvent("upstream-up", { server: server.name });
       const backlog =
@@ -140,9 +171,29 @@ async function sendHeartbeats() {
  * so the first server is asked on every cycle and only a server with nothing
  * queued lets the next one through. A busy first server therefore starves the
  * rest — which is what asking for priority means.
+ *
+ * A server is skipped until its manifest was asked for once, and while it needs
+ * an environment this machine is not on.
  */
 async function claimNext(): Promise<{ server: UpstreamServer; job: ClaimedJob } | null> {
   for (const server of upstreams) {
+    const key = serverKey(server);
+    const manifest = manifests.get(key);
+    if (manifest === undefined) continue;
+
+    const block = await claimBlock(manifest);
+    if (block !== (claimBlocks.get(key) ?? null)) {
+      console.log(`[claim] ${server.name}: ${block ?? "claiming again"}`);
+      claimBlocks.set(key, block);
+    }
+    if (block) continue;
+
+    // The server decides by what it was told last, so tell it first.
+    const { blockedPresets } = await environmentReport(manifest);
+    if (JSON.stringify(blockedPresets) !== (reportedBlocks.get(key) ?? "[]")) {
+      await sendHeartbeats();
+    }
+
     const job = await claimJob(server);
     if (job) return { server, job };
   }
@@ -279,6 +330,7 @@ async function pollLoop() {
 
 async function runPoll() {
   let lastUpdateCheck = Date.now();
+  let lastBusy = Date.now();
 
   while (running) {
     // The update check sits between jobs, never during one, so the exit in
@@ -290,6 +342,13 @@ async function runPoll() {
       } catch (err) {
         console.error("[update] check failed:", message(err));
       }
+    }
+
+    if (isUpdating() || isSyncingModels()) lastBusy = Date.now();
+    if (EXIT_WHEN_IDLE_MS > 0 && Date.now() - lastBusy >= EXIT_WHEN_IDLE_MS) {
+      console.log(`[worker] no job for ${Math.round(EXIT_WHEN_IDLE_MS / 1000)} s — exiting`);
+      process.kill(process.pid, "SIGTERM");
+      return;
     }
 
     // Only the first mode claims, and a pause or a daily window can withhold
@@ -308,11 +367,21 @@ async function runPoll() {
       continue;
     }
 
-    const claimed = await claimNext();
-    if (claimed) {
-      await processJob(claimed.server, claimed.job);
-      // Go straight round again to drain the queue.
-      continue;
+    // Closed while the environment is being switched.
+    if (beginWork()) {
+      try {
+        const claimed = await claimNext();
+        if (claimed) {
+          inFlight = { server: claimed.server, jobId: claimed.job.jobId };
+          await processJob(claimed.server, claimed.job);
+          lastBusy = Date.now();
+          // Go straight round again to drain the queue.
+          continue;
+        }
+      } finally {
+        inFlight = null;
+        endWork();
+      }
     }
     await idle(POLL_INTERVAL_MS);
   }
@@ -344,11 +413,30 @@ export function startAgent(servers: UpstreamServer[]): void {
 async function syncWithUpstreams() {
   const servers = upstreams;
   if (servers.length === 0) return;
-  const manifests = (await Promise.all(servers.map(fetchManifest))).filter(
-    (manifest): manifest is NonNullable<typeof manifest> => manifest !== null,
+  await Promise.all(
+    servers.map(async (server) => {
+      const manifest = await fetchManifest(server);
+      const key = serverKey(server);
+      // One failed request does not undo what the server said before.
+      if (manifest || !manifests.has(key)) manifests.set(key, manifest);
+    }),
   );
-  if (manifests.length > 0) await syncModels(manifests);
+  offerLocks(
+    servers.flatMap((server) => {
+      const offer = manifests.get(serverKey(server))?.environment;
+      return offer && server.acceptEnvironment
+        ? [{ server: server.name, lock: offer.lock, error: offer.error }]
+        : [];
+    }),
+  );
+  const known = servers.flatMap((server) => manifests.get(serverKey(server)) ?? []);
+  if (known.length > 0) await syncModels(known);
   await reportObjectInfo(COMFY_URL, servers);
+}
+
+/** Give the job in flight back to its server. For shutting down. */
+export async function releaseInFlight(): Promise<void> {
+  if (inFlight) await releaseJob(inFlight.server, inFlight.jobId);
 }
 
 export function stopAgent(): void {
@@ -391,6 +479,7 @@ export async function applyUpstreamChange(): Promise<void> {
 
   upstreams = servers;
   heartbeats.clear();
+  void syncWithUpstreams();
 
   // Nothing left to claim from. Heartbeats stop now; the job in flight still
   // reports back, because it carries its own server.
