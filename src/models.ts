@@ -2,14 +2,17 @@ import { copyFile, link, lstat, mkdir, open, rename, rm, stat, statfs } from "no
 import type { FileHandle } from "node:fs/promises";
 import { join } from "node:path";
 import { knownModelsDirs, modelsDirFor } from "./comfy-dirs";
-import { MODEL_STALL_MS } from "./config";
+import { DOWNLOAD_PIECE_BYTES, MODEL_STALL_MS } from "./config";
 import { isPortableName, lockId, parseLock } from "./env/schema";
 import { pushEvent } from "./events";
+import { hashFile } from "./hash-file";
+import { describeFailure, ModelError } from "./model-failure";
 import { formatBytes } from "./outputs";
 import { publicReason } from "./redact";
 import { loadSettings } from "./settings";
 import { isPrivateHost, optionalVersion, readJson } from "./upstream";
 import type { Lock } from "./env/schema";
+import type { ModelFailure } from "./model-failure";
 import type { UpstreamServer } from "./upstream";
 
 /**
@@ -246,13 +249,6 @@ async function saveState(dir: string, state: VerifiedState): Promise<void> {
   await Bun.write(join(dir, STATE_FILE), `${JSON.stringify(state, null, 2)}\n`);
 }
 
-async function hashFile(path: string): Promise<string> {
-  const hasher = new Bun.CryptoHasher("sha256");
-  const stream = Bun.file(path).stream();
-  for await (const chunk of stream) hasher.update(chunk);
-  return hasher.digest("hex");
-}
-
 // ---------------------------------------------------------------------------
 // Sync
 // ---------------------------------------------------------------------------
@@ -339,6 +335,71 @@ let queued: Promise<void> | null = null;
 let waiting = 0;
 let warnedNoDir = false;
 
+/** What of a file a response carries: a piece, or all of it from a server that has no pieces. */
+function checkSize(res: Response, model: ManifestModel, from: number): void {
+  const [, start, total] =
+    /^bytes (\d+)-\d+\/(\d+|\*)$/.exec(res.headers.get("content-range") ?? "") ?? [];
+  if (res.status === 206 && Number(start) !== from) {
+    throw new ModelError(
+      "other",
+      "the server sent another part of the file than the one asked for",
+    );
+  }
+  const said = Number(res.status === 206 ? total : res.headers.get("content-length"));
+  if (Number.isFinite(said) && said > 0 && said !== model.sizeBytes) {
+    throw new ModelError(
+      "size",
+      `size mismatch: server says ${said} bytes, manifest ${model.sizeBytes}`,
+    );
+  }
+}
+
+/**
+ * The bytes of a model in order, asked for piece by piece. `fetch` takes in
+ * whatever the server sends, however far behind the reader is, so a whole model
+ * asked for at once can end up in memory. The next piece is not asked for until
+ * the reader is done with the last one.
+ *
+ * The pieces after the first come from where the first was redirected to. That
+ * link may expire before the end, and then the way there is asked for again.
+ */
+async function* readPieces(model: ManifestModel, signal: AbortSignal): AsyncGenerator<Uint8Array> {
+  let url = model.url;
+  for (let from = 0; from < model.sizeBytes; ) {
+    const to = Math.min(from + DOWNLOAD_PIECE_BYTES, model.sizeBytes) - 1;
+    const headers = { Range: `bytes=${from}-${to}`, "Accept-Encoding": "identity" };
+    const res = await fetch(url, { headers, signal, redirect: "follow" });
+    if (!res.ok || !res.body) {
+      if (url === model.url) throw new ModelError("http", `download failed: HTTP ${res.status}`);
+      url = model.url;
+      continue;
+    }
+    if (from > 0 && res.status !== 206)
+      throw new ModelError("other", "the server stopped sending in parts");
+    checkSize(res, model, from);
+
+    const start = from;
+    for await (const chunk of res.body) {
+      from += chunk.byteLength;
+      yield chunk;
+    }
+    if (res.status !== 206) return;
+    if (from === start)
+      throw new ModelError("incomplete", `download ended at ${from} of ${model.sizeBytes} bytes`);
+    url = res.url || model.url;
+  }
+}
+
+/** {@link readPieces}, with what goes wrong on the line told apart from what goes wrong here. */
+async function* readModel(model: ManifestModel, signal: AbortSignal): AsyncGenerator<Uint8Array> {
+  try {
+    yield* readPieces(model, signal);
+  } catch (err) {
+    if (err instanceof ModelError) throw err;
+    throw new ModelError("connection", "the connection to the source failed", { cause: err });
+  }
+}
+
 /**
  * Fetch a model into `into` and check it. The manifest says how big the file is,
  * and the download is held to that: a server that keeps sending past it is not
@@ -352,35 +413,32 @@ async function downloadModel(
   into: string,
   onProgress: (received: number) => void,
 ): Promise<void> {
-  const silence = new AbortController();
+  const stop = new AbortController();
   const giveUp = () =>
-    silence.abort(new Error(`nothing arrived for ${Math.round(MODEL_STALL_MS / 1000)} s`));
+    stop.abort(
+      new ModelError("stalled", `nothing arrived for ${Math.round(MODEL_STALL_MS / 1000)} s`),
+    );
   let timer = setTimeout(giveUp, MODEL_STALL_MS);
 
   // Whatever an earlier run left could be longer, or a link to another file.
   await rm(into, { force: true });
   let file: FileHandle | null = null;
   try {
-    const res = await fetch(model.url, { signal: silence.signal, redirect: "follow" });
-    if (!res.ok || !res.body) throw new Error(`download failed: HTTP ${res.status}`);
-
-    const declared = Number(res.headers.get("content-length"));
-    if (Number.isFinite(declared) && declared > 0 && declared !== model.sizeBytes) {
-      throw new Error(`size mismatch: server says ${declared} bytes, manifest ${model.sizeBytes}`);
-    }
-
     // Hash while downloading; writing tens of gigabytes and then reading them
     // back to hash would double the disk traffic.
     const hasher = new Bun.CryptoHasher("sha256");
-    // Not `Bun.file().writer()`, which says nothing about a write that failed.
-    file = await open(into, "w");
     let written = 0;
-    for await (const chunk of res.body) {
+    for await (const chunk of readModel(model, stop.signal)) {
       clearTimeout(timer);
       timer = setTimeout(giveUp, MODEL_STALL_MS);
+      // Not `Bun.file().writer()`, which says nothing about a write that failed.
+      file ??= await open(into, "w");
       written += chunk.byteLength;
       if (written > model.sizeBytes) {
-        throw new Error(`more than the ${model.sizeBytes} bytes the manifest promised`);
+        throw new ModelError(
+          "size",
+          `more than the ${model.sizeBytes} bytes the manifest promised`,
+        );
       }
       hasher.update(chunk);
       for (let at = 0; at < chunk.byteLength; ) {
@@ -389,25 +447,34 @@ async function downloadModel(
       onProgress(written);
     }
     clearTimeout(timer);
-    await file.sync();
-    await file.close();
+    await file?.sync();
+    await file?.close();
     file = null;
 
     if (written !== model.sizeBytes) {
-      throw new Error(`download ended at ${written} of ${model.sizeBytes} bytes`);
+      throw new ModelError(
+        "incomplete",
+        `download ended at ${written} of ${model.sizeBytes} bytes`,
+      );
     }
     const digest = hasher.digest("hex");
     if (digest !== model.sha256) {
-      throw new Error(`sha256 mismatch (got ${digest.slice(0, 12)}…, ${written} bytes)`);
+      throw new ModelError(
+        "hash",
+        `sha256 mismatch (got ${digest.slice(0, 12)}…, ${written} bytes)`,
+      );
     }
   } catch (err) {
+    const reason = stop.signal.aborted ? stop.signal.reason : err;
+    // A response that is only let go of goes on arriving, all of it.
+    stop.abort();
     try {
       await file?.close();
     } catch {
       // Already failing; the partial file is what matters, and it goes next.
     }
     await rm(into, { force: true });
-    throw silence.signal.aborted ? silence.signal.reason : err;
+    throw reason;
   } finally {
     clearTimeout(timer);
   }
@@ -418,7 +485,10 @@ async function checkFreeSpace(dir: string, bytes: number): Promise<void> {
   const { bavail, bsize } = await statfs(dir);
   const free = bavail * bsize;
   if (free < bytes) {
-    throw new Error(`needs ${formatBytes(bytes)} of disk space, ${formatBytes(free)} is free`);
+    throw new ModelError(
+      "disk-full",
+      `needs ${formatBytes(bytes)} of disk space, ${formatBytes(free)} is free`,
+    );
   }
 }
 
@@ -470,12 +540,41 @@ export type ModelTask = {
   reason?: string;
 };
 
+export type ModelProgress = { model: string; state: "waiting" | "checking" | "downloading" };
+
 const tasks = new Map<string, ModelTask>();
+
+/** The last failure of each model that is still missing, with the version it is about. */
+const failures = new Map<string, ModelFailure & { sha256: string }>();
+/** Of either list, so that a heartbeat stays small. */
+const MAX_REPORTED = 50;
+
+/**
+ * Why models of `wanted` are missing, for the server that wants them. A failure
+ * stays while the model is tried again, until it is there.
+ */
+export function modelFailures(wanted: ManifestModel[]): ModelFailure[] {
+  const versions = new Set(wanted.map((model) => `${keyOf(model)} ${model.sha256}`));
+  return [...failures.values()]
+    .filter(({ model, sha256 }) => versions.has(`${model} ${sha256}`))
+    .slice(0, MAX_REPORTED)
+    .map(({ sha256: _sha256, ...failure }) => failure);
+}
 let announced = "";
 
 /** The models still missing, for the page. */
 export function modelTasks(): ModelTask[] {
   return [...tasks.values()];
+}
+
+/** How far the missing models of `wanted` are. One that failed is in {@link modelFailures}. */
+export function modelProgress(wanted: ManifestModel[]): ModelProgress[] {
+  const keys = new Set(wanted.map(keyOf));
+  return [...tasks.values()]
+    .flatMap(({ key, state }) =>
+      state !== "failed" && keys.has(key) ? [{ model: key, state }] : [],
+    )
+    .slice(0, MAX_REPORTED);
 }
 
 async function sizeOf(path: string): Promise<number | null> {
@@ -502,6 +601,9 @@ async function planTasks(
   others: string[],
 ): Promise<void> {
   tasks.clear();
+  for (const [key, { sha256 }] of failures) {
+    if (wanted.get(key)?.sha256 !== sha256) failures.delete(key);
+  }
   const downloads: string[] = [];
   let total = 0;
   for (const [key, model] of wanted) {
@@ -625,6 +727,7 @@ async function syncNow(): Promise<void> {
         }
         if (noted.sha256 === model.sha256) {
           ready.set(key, model.sha256);
+          failures.delete(key);
           tasks.delete(key);
           // Another version that was fetched but never took this one's place.
           await rm(finished, { force: true });
@@ -663,22 +766,34 @@ async function syncNow(): Promise<void> {
       const kept = await sizeOf(finished);
       if (kept !== model.sizeBytes) {
         await rm(finished, { force: true });
-        throw new Error(`only ${kept ?? 0} of ${model.sizeBytes} bytes were written`);
+        throw new ModelError(
+          "incomplete",
+          `only ${kept ?? 0} of ${model.sizeBytes} bytes were written`,
+        );
       }
       await putInPlace(finished, target, noted);
       const { mtimeMs } = await stat(target);
       state[key] = { sha256: model.sha256, mtimeMs, downloadedSize };
       await saveState(dir, state);
       ready.set(key, model.sha256);
+      failures.delete(key);
       console.log(`[models] ${key} ready`);
       tasks.delete(key);
     } catch (err) {
       if (!isWanted(model)) {
         console.log(`[models] ${key} is not wanted any more`);
         tasks.delete(key);
+        failures.delete(key);
         continue;
       }
-      const reason = publicReason(err).slice(0, 300);
+      failures.set(key, {
+        model: key,
+        ...describeFailure(err),
+        at: Date.now(),
+        sha256: model.sha256,
+      });
+      const cause = err instanceof ModelError ? (err.cause ?? err) : err;
+      const reason = publicReason(cause).slice(0, 300);
       console.error(`[models] ${key} failed: ${reason}`);
       tasks.set(key, { ...task, state: "failed", reason });
     }

@@ -18,7 +18,7 @@ let inManifest: () => string | undefined;
 let respond: () => Promise<Response> | Response;
 let beats = 0;
 /** What the last heartbeat said. */
-let lastBeat: { accepting?: boolean; disks?: unknown } = {};
+let lastBeat: { accepting?: boolean; disks?: unknown; modelFailures?: unknown } = {};
 let manifests = 0;
 let server: ReturnType<typeof Bun.serve>;
 
@@ -156,5 +156,29 @@ test("a heartbeat says how much room is left, and not where", async () => {
   await until(() => Array.isArray(lastBeat.disks) && lastBeat.disks.length > 0);
   expect(lastBeat.disks).toEqual([
     { uses: ["models", "outputs"], total: expect.any(Number), free: expect.any(Number) },
+  ]);
+});
+
+test("a heartbeat says why a model of this server is missing", async () => {
+  await saveSettings({ comfyDir: await mkdtemp(join(tmpdir(), "comfy-")) });
+  const model = {
+    filename: "page.safetensors",
+    dest: "loras",
+    url: `http://127.0.0.1:${server.port}/page`,
+    sha256: "a".repeat(64),
+    sizeBytes: 10,
+  };
+  respond = () =>
+    Response.json({ version: "v1", presets: [{ id: "p", name: "P", models: [model] }] });
+  await start();
+  // The server answers every other path with an empty 204.
+  await until(() => Array.isArray(lastBeat.modelFailures) && lastBeat.modelFailures.length > 0);
+  expect(lastBeat.modelFailures).toEqual([
+    {
+      model: "loras/page.safetensors",
+      code: expect.any(String),
+      message: expect.any(String),
+      at: expect.any(Number),
+    },
   ]);
 });

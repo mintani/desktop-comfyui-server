@@ -65,6 +65,9 @@ export const HEARTBEAT_INTERVAL_MS = Number(process.env.HEARTBEAT_INTERVAL_MS ??
 /** How long a model download may go without a byte arriving. */
 export const MODEL_STALL_MS = Number(process.env.MODEL_STALL_MS ?? "60000");
 
+/** How much of a model is asked for at a time, which is about what is held in memory of it. */
+export const DOWNLOAD_PIECE_BYTES = Number(process.env.DOWNLOAD_PIECE_BYTES) || 64 * 1024 * 1024;
+
 /** How often preset models and node definitions are synced with upstreams. */
 export const MODEL_SYNC_INTERVAL_MS = Number(process.env.MODEL_SYNC_INTERVAL_MS ?? "600000");
 

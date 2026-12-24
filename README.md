@@ -416,6 +416,13 @@ without `link` the server can still be added by hand.
   "disks": [                        // bytes; one entry for each drive, empty when no folder is set; absent from *Test*
     { "uses": ["models", "outputs"], "total": 2000398934016, "free": 512110190592 }
   ],
+  "modelFailures": [                // why models from this server's manifest are missing; absent from *Test*
+    { "model": "loras/foo.safetensors", "code": "size", "at": 1798140000000,
+      "message": "size mismatch: server says 1000 bytes, manifest 2000" }
+  ],
+  "modelTasks": [                   // the other missing ones: waiting | checking | downloading; absent from *Test*
+    { "model": "vae/bar.safetensors", "state": "downloading" }
+  ],
   "features": ["source-video"],     // what this app can take besides images and text
   "environment": {                  // what ComfyUI here is made of; absent from *Test*
     "schemaVersion": 1,
@@ -436,6 +443,15 @@ without `link` the server can still be added by hand.
 `disks` is the room left where models go and where ComfyUI writes its results:
 two entries when those are on different drives. Paths and drive names stay on
 this machine.
+
+`modelFailures` and `modelTasks` are the whole list each time, up to 50, empty
+when there is nothing to say. A
+failure stays while the model is tried again, until it is there or no longer
+asked for. `code` is one of `size` (the file at the source is not the size the
+manifest says), `incomplete`, `hash`, `http` (the source refused), `connection`,
+`stalled`, `disk-full`, `file` (a file on this machine could not be read or
+replaced) and `other`; treat one you do not know as `other`. `message` is
+English, up to 200 characters, and holds no address and no path of this machine.
 
 `environment` has a [JSON Schema](schemas/environment-report.schema.json); its
 fields are explained in
@@ -846,6 +862,14 @@ loads nothing from anywhere else.
 Upstream secrets are stored in plain text in `.state.json` under `DATA_DIR`,
 the same way `.env` would hold them. The file is written readable by its owner
 only; treat it like `.env` all the same.
+
+### Logs
+
+What the app prints is also kept in `logs/` under `DATA_DIR`, for the desktop
+app `%APPDATA%\desktop-comfyui-server\logs`: one file a day, 14 days, at most
+4 MB a day. Secrets, tokens, link codes and the full addresses of downloads are
+left out, and the home folder is written as `~`. Names of models and other
+folders are in there, so read a file before sending it to anyone.
 
 ## Building it yourself
 

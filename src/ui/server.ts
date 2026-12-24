@@ -22,6 +22,7 @@ import {
 } from "../env/manager";
 import { listEvents } from "../events";
 import { clearFinishedJobs, listJobs, removeJob } from "../jobs";
+import { hideFromLog } from "../log-file";
 import { outputsSnapshot, rescanOutputs, trimOutputs } from "../outputs";
 import { latestProgress } from "../progress";
 import {
@@ -240,6 +241,7 @@ async function handleUpstreamTest(req: Request): Promise<Response> {
     if (!hostId) return fail("a host id is needed");
     const secret = (input.secret ?? "").trim() || stored?.secret || "";
     if (!secret) return fail("a secret is needed");
+    hideFromLog(secret);
 
     const { comfyStatus, queueRunning, queuePending, gpu } = latestStatus();
     const result = await testUpstream(
@@ -266,6 +268,7 @@ async function handleLink(req: Request): Promise<Response> {
     const url = normaliseUpstreamUrl(body.url ?? "");
     const code = (body.code ?? "").trim();
     if (!code) return fail("a link code is required");
+    hideFromLog(code);
 
     const linked = await claimLinkCode(url, code);
 

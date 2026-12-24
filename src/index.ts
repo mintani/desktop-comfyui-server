@@ -1,12 +1,14 @@
 import { mkdir } from "node:fs/promises";
+import { join } from "node:path";
 import { releaseInFlight, removeInputVideo, startAgent, stopAgent } from "./agent";
 import { startComfy, startComfyWatch, stopComfy } from "./comfy-process";
-import { COMFY_AUTOSTART, COMFY_URL, DATA_DIR, UI_ENABLED, WORKFLOW_DIR } from "./config";
+import { COMFY_AUTOSTART, COMFY_URL, DATA_DIR, UI_ENABLED, UI_TOKEN, WORKFLOW_DIR } from "./config";
 import { runEnvCommand } from "./env/cli";
 import { startEnvironment, stopEnvironment } from "./env/manager";
 import { releaseOwnership } from "./env/store";
 import { killHelpers } from "./env/uv";
 import { loadJobs } from "./jobs";
+import { hideFromLog, startLogFile } from "./log-file";
 import { startOutputWatch } from "./outputs";
 import { startProgressWatch, stopProgressWatch } from "./progress";
 import { loadSettings } from "./settings";
@@ -23,6 +25,8 @@ if (process.argv[2] === "env") process.exit(await runEnvCommand(process.argv.sli
 // nothing here can assume the places it writes to already exist.
 await mkdir(DATA_DIR, { recursive: true });
 await mkdir(WORKFLOW_DIR, { recursive: true });
+hideFromLog(UI_TOKEN);
+startLogFile(join(DATA_DIR, "logs"));
 
 const settings = await loadSettings();
 await loadJobs();
