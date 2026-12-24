@@ -143,6 +143,7 @@ async function sendHeartbeats() {
   const { versions: _versions, ...status } = await refreshStatus();
   await checkModelsAreRead(COMFY_URL);
   const readyModels = getReadyModels();
+  const { accepting } = acceptState(await loadSettings());
 
   await Promise.all(
     upstreams.map(async (server) => {
@@ -156,6 +157,7 @@ async function sendHeartbeats() {
         // preset jobs only to hosts whose set covers the preset.
         readyModels,
         environment,
+        accepting,
         currentJob:
           inFlight && serverKey(inFlight.server) === serverKey(server) ? inFlight.jobId : null,
       });
