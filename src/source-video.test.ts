@@ -128,7 +128,7 @@ test("an input video goes through ComfyUI and is removed when the run is over", 
   await start();
   await until(() => calls.includes("jobs/job/complete"));
 
-  expect(features).toEqual(["source-video"]);
+  expect(features).toContain("source-video");
   expect(calls).toEqual(["jobs/job/source", "jobs/job/result", "jobs/job/complete"]);
   expect(queued?.["1"].inputs.file).toBe("desktop-comfyui-server_input.webm");
   expect(duringRun).toEqual(["desktop-comfyui-server_input.webm"]);

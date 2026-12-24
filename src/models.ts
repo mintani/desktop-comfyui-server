@@ -37,6 +37,7 @@ export type ManifestModel = {
   url: string;
   sha256: string;
   sizeBytes: number;
+  /** The folder under models/, with "/" between the parts of a deeper one. */
   dest: string;
   minComfyui?: string;
   minCuda?: string;
@@ -75,6 +76,7 @@ function keyOf(model: ManifestModel): string {
 
 // The server validates too, but this side writes to the filesystem, so it
 // guards itself: names with separators or dots-only could point outside models/.
+// A folder path is checked folder by folder.
 const refusedNames = new Set<string>();
 
 function isSafeName(value: string): boolean {
@@ -84,6 +86,19 @@ function isSafeName(value: string): boolean {
     console.warn(`[models] left out: ${JSON.stringify(value)} cannot be a file name everywhere`);
   }
   return false;
+}
+
+const MAX_DEST_DEPTH = 8;
+const MAX_DEST_LENGTH = 200;
+
+/** One folder under models/, or a path of them like "Some/model/unet". */
+function isSafeDest(value: string): boolean {
+  const folders = value.split("/");
+  return (
+    value.length <= MAX_DEST_LENGTH &&
+    folders.length <= MAX_DEST_DEPTH &&
+    folders.every((folder) => isSafeName(folder))
+  );
 }
 
 /**
@@ -123,7 +138,7 @@ function isManifestModel(value: unknown, server: UpstreamServer): value is Manif
     m.sizeBytes > 0 &&
     m.sizeBytes <= MAX_MODEL_BYTES &&
     typeof m.dest === "string" &&
-    isSafeName(m.dest)
+    isSafeDest(m.dest)
   );
 }
 
@@ -294,7 +309,8 @@ export async function checkModelsAreRead(comfyUrl: string): Promise<void> {
         .catch(() => null);
       if (!Array.isArray(listed)) return;
 
-      const names = new Set<unknown>(listed);
+      // On Windows ComfyUI lists what is in deeper folders with backslashes.
+      const names = new Set(listed.map((name) => String(name).replaceAll("\\", "/")));
       for (const key of keys) {
         if (names.has(key.slice(dest.length + 1))) unread.delete(key);
         else if (!unread.has(key)) {

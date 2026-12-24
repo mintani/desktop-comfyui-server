@@ -255,6 +255,58 @@ test("model names Windows cannot hold are left out of a manifest", async () => {
   expect(manifest?.presets[0]?.models.map((model) => model.filename)).toEqual([names.at(-1)!]);
 });
 
+test("a deeper folder is taken when every part of it is a plain name", async () => {
+  const good = ["loras", "Some/model/unet", "a/b/c/d/e/f/g/h"];
+  const bad = ["../x", "a/../b", "a/./b", "/a", "a/", "a//b", "C:/a", "a\\b", "a/nul", "a/b.", ""];
+  bad.push("a/b/c/d/e/f/g/h/i", `${"a".repeat(150)}/${"b".repeat(60)}`);
+  const models = [...good, ...bad].map((dest) => ({ ...lora("x", "x"), dest }));
+  const jobs = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    fetch: () => Response.json({ presets: [{ id: "p", name: "p", models }] }),
+  });
+  const url = `http://127.0.0.1:${jobs.port}`;
+  const manifest = await fetchManifest({ name: "s", url, hostId: "h", secret: "x" });
+  await jobs.stop(true);
+  expect(manifest?.presets[0]?.models.map((model) => model.dest)).toEqual(good);
+});
+
+test("files of one name in different folders are kept apart", async () => {
+  const dests = ["Nested/one/unet", "Nested/one/vae", "Nested/two/vae"];
+  const models = dests.map((dest) => ({ ...lora("model.safetensors", dest), dest }));
+  const config = { ...lora("config.json", "from the net"), dest: dests[0]! };
+  for (const { dest } of models) {
+    await mkdir(join(other, "..", dest), { recursive: true });
+    await writeFile(join(other, "..", dest, "model.safetensors"), dest);
+  }
+  await syncModels("servers", [...models, config]);
+
+  const root = join(read, "..");
+  for (const dest of dests) {
+    expect(await readFile(join(root, dest, "model.safetensors"), "utf8")).toBe(dest);
+  }
+  expect(await readFile(join(root, dests[0]!, "config.json"), "utf8")).toBe("from the net");
+
+  // As ComfyUI on Windows lists them.
+  const listed = ["one\\unet\\model.safetensors", "one\\vae\\model.safetensors"];
+  const comfy = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    fetch: (req) =>
+      new URL(req.url).pathname === "/models/Nested"
+        ? Response.json(listed)
+        : new Response(null, { status: 404 }),
+  });
+  await checkModelsAreRead(`http://127.0.0.1:${comfy.port}`);
+  await comfy.stop(true);
+  expect(getReadyModels().filter((key) => key.startsWith("Nested/"))).toEqual([
+    "Nested/one/unet/config.json",
+    "Nested/one/unet/model.safetensors",
+    "Nested/one/vae/model.safetensors",
+  ]);
+  expect(getUnreadModels()).toContain("Nested/two/vae/model.safetensors");
+});
+
 test.skipIf(process.platform === "win32")(
   "a download that does not fit on the disk replaces nothing",
   async () => {

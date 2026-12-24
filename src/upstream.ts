@@ -266,7 +266,7 @@ export async function claimLinkCode(url: string, code: string): Promise<LinkedHo
  * What a server may only send to an app that says it can take it. An older app
  * would run such a job without the part it does not know.
  */
-const FEATURES = ["source-video"];
+const FEATURES = ["source-video", "nested-models"];
 
 function authHeaders(server: UpstreamServer): Record<string, string> {
   return {
