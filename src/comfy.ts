@@ -89,11 +89,11 @@ export async function checkComfy(baseUrl: string): Promise<ComfyStatusResult> {
 type UploadImageResponse = { name?: string; subfolder?: string; type?: string };
 
 /**
- * Push an image into ComfyUI's input folder and return the name to reference it
+ * Push an image or a video into ComfyUI's input folder and return the name to reference it
  * by. ComfyUI may rename on collision, so the returned name is authoritative
  * and must be what gets written into the workflow.
  */
-export async function uploadImage(
+export async function uploadInput(
   baseUrl: string,
   filename: string,
   contentType: string,
@@ -106,7 +106,7 @@ export async function uploadImage(
   const res = await fetch(`${baseUrl}/upload/image`, {
     method: "POST",
     body: form,
-    signal: AbortSignal.timeout(30_000),
+    signal: AbortSignal.timeout(60_000),
   });
 
   if (!res.ok) {

@@ -48,11 +48,20 @@ export function knownModelsDirs(settings: Settings): string[] {
   return [...new Set(places.filter((place) => place && existsSync(place)))];
 }
 
-/** Where ComfyUI writes its outputs, or `null` when there is no such folder. */
-export function outputDirFor(settings: Settings): string | null {
+function userDirFor(settings: Settings, folder: "input" | "output"): string | null {
   if (settings.environment.mode === "managed") {
-    const shared = join(PATHS.shared, "output");
+    const shared = join(PATHS.shared, folder);
     return existsSync(shared) ? shared : null;
   }
-  return insideComfy(settings.comfyDir, "output");
+  return insideComfy(settings.comfyDir, folder);
+}
+
+/** Where ComfyUI writes its outputs, or `null` when there is no such folder. */
+export function outputDirFor(settings: Settings): string | null {
+  return userDirFor(settings, "output");
+}
+
+/** Where ComfyUI keeps the files it was sent, or `null` when there is no such folder. */
+export function inputDirFor(settings: Settings): string | null {
+  return userDirFor(settings, "input");
 }

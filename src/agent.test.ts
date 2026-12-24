@@ -1,4 +1,7 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
+import { mkdtemp } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { pauseUntil } from "./accepting";
 import { reloadAgent } from "./agent";
 import { saveSettings } from "./settings";
@@ -15,7 +18,7 @@ let inManifest: () => string | undefined;
 let respond: () => Promise<Response> | Response;
 let beats = 0;
 /** What the last heartbeat said. */
-let lastBeat: { accepting?: boolean } = {};
+let lastBeat: { accepting?: boolean; disks?: unknown } = {};
 let manifests = 0;
 let server: ReturnType<typeof Bun.serve>;
 
@@ -53,7 +56,7 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
-  await saveSettings({ pauseUntil: null });
+  await saveSettings({ pauseUntil: null, comfyDir: "" });
   await reloadAgent([]);
   await server.stop(true);
 });
@@ -142,4 +145,16 @@ test("a heartbeat says when jobs are held back, and when they are taken again", 
 
   await saveSettings({ pauseUntil: null });
   await until(() => lastBeat.accepting === true);
+});
+
+test("a heartbeat says how much room is left, and not where", async () => {
+  await start();
+  await until(() => Array.isArray(lastBeat.disks));
+  expect(lastBeat.disks).toEqual([]);
+
+  await saveSettings({ comfyDir: await mkdtemp(join(tmpdir(), "comfy-")) });
+  await until(() => Array.isArray(lastBeat.disks) && lastBeat.disks.length > 0);
+  expect(lastBeat.disks).toEqual([
+    { uses: ["models", "outputs"], total: expect.any(Number), free: expect.any(Number) },
+  ]);
 });
