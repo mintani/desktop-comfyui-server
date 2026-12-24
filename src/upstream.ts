@@ -9,7 +9,7 @@
  * The protocol is six endpoints under `/api/internal/hosts/:hostId`, all
  * authenticated with `Authorization: Bearer <secret>`:
  *
- * - `POST /heartbeat`                 — report ComfyUI status, may return `{ pendingJobs }`
+ * - `POST /heartbeat`                 — report ComfyUI status, may return `{ pendingJobs, manifestVersion }`
  * - `POST /jobs/claim`                — take the next job, or 204 when idle
  * - `POST /jobs/:jobId/result`        — upload the produced file as the raw body
  * - `POST /jobs/:jobId/complete`      — mark done, with `{ data }`: what the run reported besides files
@@ -261,12 +261,22 @@ function authHeaders(server: UpstreamServer): Record<string, string> {
 export type HeartbeatAck = {
   /** Jobs waiting for this host. Older servers omit it. */
   pendingJobs?: number;
+  /** Changes with the content of this host's manifest. Older servers omit it. */
+  manifestVersion?: string;
 };
 
-/** Only the field this side knows, and only when it is a number. */
+/** A version is only ever compared, so its form is the server's choice. */
+export function optionalVersion(value: unknown): string | undefined {
+  return typeof value === "string" && value !== "" && value.length <= 200 ? value : undefined;
+}
+
+/** Only the fields this side knows, and only when they are what they should be. */
 function toAck(body: unknown): HeartbeatAck {
-  const pending = isRecord(body) ? optionalNumber(body.pendingJobs) : undefined;
-  return pending === undefined ? {} : { pendingJobs: pending };
+  if (!isRecord(body)) return {};
+  return {
+    pendingJobs: optionalNumber(body.pendingJobs),
+    manifestVersion: optionalVersion(body.manifestVersion),
+  };
 }
 
 export async function sendHeartbeat(
@@ -345,8 +355,8 @@ export async function testUpstream(
         error: reason ? `HTTP ${res.status} ${reason}` : `HTTP ${res.status}`,
       };
     }
-    const ack = toAck(await readJson(res, SMALL_BODY_LIMIT));
-    return { ok: true, ms, ...ack };
+    const { pendingJobs } = toAck(await readJson(res, SMALL_BODY_LIMIT));
+    return { ok: true, ms, pendingJobs };
   } catch (err) {
     return {
       ok: false,

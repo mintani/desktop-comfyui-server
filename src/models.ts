@@ -8,7 +8,7 @@ import { pushEvent } from "./events";
 import { formatBytes } from "./outputs";
 import { publicReason } from "./redact";
 import { loadSettings } from "./settings";
-import { isPrivateHost, readJson } from "./upstream";
+import { isPrivateHost, optionalVersion, readJson } from "./upstream";
 import type { Lock } from "./env/schema";
 import type { UpstreamServer } from "./upstream";
 
@@ -59,6 +59,8 @@ export type OfferedEnvironment = {
 };
 
 export type Manifest = {
+  /** What a heartbeat answers with while this is still the latest. Older servers omit it. */
+  version?: string;
   presets: Array<{ id: string; name: string; models: ManifestModel[]; needs: PresetNeeds }>;
   environment?: OfferedEnvironment;
 };
@@ -170,6 +172,7 @@ export async function fetchManifest(server: UpstreamServer): Promise<Manifest | 
     const body = (await readJson(res, MANIFEST_LIMIT)) as {
       presets?: unknown;
       environment?: unknown;
+      version?: unknown;
     };
     if (!Array.isArray(body.presets)) return null;
     const presets = body.presets.flatMap((preset) => {
@@ -181,7 +184,11 @@ export async function fetchManifest(server: UpstreamServer): Promise<Manifest | 
         : [];
       return [{ id: p.id, name: p.name, models, needs: toNeeds(p.requires, models) }];
     });
-    return { presets, environment: toOffer(body.environment) };
+    return {
+      version: optionalVersion(body.version),
+      presets,
+      environment: toOffer(body.environment),
+    };
   } catch (err) {
     console.error(
       `[models] ${server.name} manifest error:`,
