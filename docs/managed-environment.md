@@ -211,6 +211,9 @@ A server adds two optional things to the manifest:
 All but `requires.environment` also work for machines running their own ComfyUI,
 which is where an outdated install shows up.
 
+A machine sees a new lock within ten minutes, or at its next heartbeat when the
+server gives its manifest a version (see *Manifest* in the README).
+
 ## Compatibility
 
 | Server | App | What happens |

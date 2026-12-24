@@ -384,13 +384,13 @@ has a reason, `{ "error": "…" }` is the shape the app knows how to show.
 | Method | Path                       | Body sent                          | Answer expected                        | Timeout | When                          |
 | ------ | -------------------------- | ---------------------------------- | -------------------------------------- | ------- | ----------------------------- |
 | POST   | `/api/internal/hosts/link` | `{ code }`                         | `{ hostId, hostSecret, hostName? }`    | 15 s    | once, from *Link*             |
-| POST   | `/heartbeat`               | `HostStatus` (below)               | `{ pendingJobs? }`                     | 10 s    | every 30 s, and from *Test*   |
+| POST   | `/heartbeat`               | `HostStatus` (below)               | `{ pendingJobs?, manifestVersion? }`   | 10 s    | every 30 s, and from *Test*   |
 | POST   | `/jobs/claim`              | —                                  | `ClaimedJob` (below), or `204` if idle | 10 s    | every 5 s while accepting     |
 | POST   | `/jobs/:jobId/result`      | the produced file, raw             | any 2xx                                | 120 s   | after a run that made a file  |
 | POST   | `/jobs/:jobId/complete`    | `{ data }` (below)                 | any 2xx                                | 10 s    | after `result`, or at once    |
 | POST   | `/jobs/:jobId/fail`        | `{ reason }`                       | any 2xx                                | 10 s    | when a run gives up           |
 | POST   | `/jobs/:jobId/release`     | `{ reason }`                       | any 2xx, or `404`                      | 3 s     | when shut down during a job   |
-| GET    | `/manifest`                | —                                  | `Manifest` (below), or `404`           | 15 s    | at start, then every 10 min   |
+| GET    | `/manifest`                | —                                  | `Manifest` (below), or `404`           | 15 s    | at start, every 10 min, and when its version changes |
 | PUT    | `/object-info`             | ComfyUI's `/object_info` JSON      | any 2xx, or `404`                      | 60 s    | with the manifest sync        |
 
 `manifest`, `object-info` and `release` are optional: a `404` is taken as "this
@@ -542,6 +542,7 @@ preset only to hosts that hold its models.
 
 ```jsonc
 {
+  "version": "5f1c0a9e27d3b846",          // optional: see below
   "presets": [
     {
       "id": "anime-v1",
@@ -576,6 +577,14 @@ A host that lacks what `requires`, `minComfyui` or `minCuda` ask for lists the
 preset in the heartbeat's `blockedPresets`. With `environment.required`, a host
 on any other environment claims nothing. The lock is installed only where the
 user allowed this server to send one.
+
+A server that wants a change picked up at the next heartbeat instead of within
+ten minutes answers each heartbeat with a `manifestVersion`, and puts the same
+string into the manifest as `version`. The host fetches the manifest whenever
+the two differ, and again after the next heartbeat if that failed. Make the
+version from what the host acts on (a hash does), without signed links or times:
+one that changes on its own has every host fetching every 30 s. Without it, the
+host keeps to the ten minutes.
 
 In the portable bundle
 that is `ComfyUI/models`, the folder it reads. A file another models folder on
