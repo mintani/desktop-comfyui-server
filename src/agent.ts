@@ -54,6 +54,10 @@ let upstreams: UpstreamServer[] = [];
 const heartbeats = new Map<string, HeartbeatState>();
 /** What each server last published; `null` when it has nothing or did not answer. */
 const manifests = new Map<string, Manifest | null>();
+/** The version of what `manifests` holds, for the servers that give one. */
+const manifestVersions = new Map<string, string>();
+/** Servers whose manifest is on its way. */
+const fetchingManifest = new Set<string>();
 /** What each server was last told this machine can and cannot run. */
 const reportedBlocks = new Map<string, string>();
 /** Why nothing is claimed from a server, so the log says it once. */
@@ -172,6 +176,7 @@ async function sendHeartbeats() {
         `[heartbeat] ${server.name} OK — comfy: ${status.comfyStatus}` +
           ` | running: ${status.queueRunning} | pending: ${status.queuePending}${backlog}`,
       );
+      if (ack.manifestVersion) void followManifest(server, ack.manifestVersion);
     }),
   );
 }
@@ -425,21 +430,52 @@ export function startAgent(servers: UpstreamServer[]): void {
   void pollLoop();
 }
 
+/**
+ * Ask a server for its manifest and keep the answer. `announced` is the version
+ * its heartbeat gave, for a manifest that does not name its own.
+ */
+async function refreshManifest(server: UpstreamServer, announced?: string): Promise<boolean> {
+  const key = serverKey(server);
+  fetchingManifest.add(key);
+  try {
+    const manifest = await fetchManifest(server);
+    // One failed request does not undo what the server said before.
+    if (manifest || !manifests.has(key)) manifests.set(key, manifest);
+    const version = manifest?.version ?? announced;
+    if (manifest && version) manifestVersions.set(key, version);
+    return manifest !== null;
+  } finally {
+    fetchingManifest.delete(key);
+  }
+}
+
+/**
+ * Fetch a manifest as soon as a heartbeat says it changed, rather than with the
+ * next sync. The version is kept only once the manifest is here, so whatever
+ * goes wrong or changes on the way is made up for after the next heartbeat.
+ */
+async function followManifest(server: UpstreamServer, version: string): Promise<void> {
+  const key = serverKey(server);
+  if (version === manifestVersions.get(key) || fetchingManifest.has(key)) return;
+  console.log(`[models] ${server.name} has a new manifest, fetching it`);
+  if (await refreshManifest(server, version)) applyManifests();
+}
+
 async function syncWithUpstreams() {
+  const servers = upstreams;
+  await Promise.all(servers.map((server) => refreshManifest(server)));
+  applyManifests();
+  if (servers.length > 0) await reportObjectInfo(COMFY_URL, servers);
+}
+
+/** Hand what the servers ask for to the parts that install and download it. */
+function applyManifests(): void {
   const servers = upstreams;
   if (servers.length === 0) {
     offerLocks([]);
     dropModels("servers");
     return;
   }
-  await Promise.all(
-    servers.map(async (server) => {
-      const manifest = await fetchManifest(server);
-      const key = serverKey(server);
-      // One failed request does not undo what the server said before.
-      if (manifest || !manifests.has(key)) manifests.set(key, manifest);
-    }),
-  );
   offerLocks(
     servers.flatMap((server) => {
       const offer = manifests.get(serverKey(server))?.environment;
@@ -459,10 +495,8 @@ async function syncWithUpstreams() {
   const known = servers.flatMap((server) => manifests.get(serverKey(server)) ?? []);
   if (known.length > 0) {
     const models = known.flatMap(({ presets }) => presets.flatMap((preset) => preset.models));
-    // Not waited for: a large download would hold up the report below.
     void syncModels("servers", models);
   }
-  await reportObjectInfo(COMFY_URL, servers);
 }
 
 /** Give the job in flight back to its server. For shutting down. */
