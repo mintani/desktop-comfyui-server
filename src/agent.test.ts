@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
+import { pauseUntil } from "./accepting";
 import { reloadAgent } from "./agent";
+import { saveSettings } from "./settings";
 import type { UpstreamServer } from "./upstream";
 
 // Beats come every 50 ms here (test/setup.ts) and the regular sync every 10
@@ -12,6 +14,8 @@ let announced: string | undefined;
 let inManifest: () => string | undefined;
 let respond: () => Promise<Response> | Response;
 let beats = 0;
+/** What the last heartbeat said. */
+let lastBeat: { accepting?: boolean } = {};
 let manifests = 0;
 let server: ReturnType<typeof Bun.serve>;
 
@@ -35,7 +39,7 @@ beforeEach(() => {
     async fetch(req) {
       const { pathname } = new URL(req.url);
       if (pathname.endsWith("/heartbeat")) {
-        await req.arrayBuffer();
+        lastBeat = (await req.json()) as typeof lastBeat;
         beats += 1;
         return Response.json({ pendingJobs: 0, manifestVersion: announced });
       }
@@ -49,6 +53,7 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
+  await saveSettings({ pauseUntil: null });
   await reloadAgent([]);
   await server.stop(true);
 });
@@ -126,4 +131,15 @@ test("a version that changes during a fetch is fetched after it, one at a time",
   finish();
   await settle();
   expect(manifests).toBe(3);
+});
+
+test("a heartbeat says when jobs are held back, and when they are taken again", async () => {
+  await start();
+  await until(() => lastBeat.accepting === true);
+
+  await saveSettings({ pauseUntil: pauseUntil(10) });
+  await until(() => lastBeat.accepting === false);
+
+  await saveSettings({ pauseUntil: null });
+  await until(() => lastBeat.accepting === true);
 });
