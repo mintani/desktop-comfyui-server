@@ -1,6 +1,6 @@
 import { Buffer } from "node:buffer";
 import { rm } from "node:fs/promises";
-import { basename, join } from "node:path";
+import { join } from "node:path";
 import { acceptState } from "./accepting";
 import { RunStoppedError, uploadInput } from "./comfy";
 import { inputDirFor } from "./comfy-dirs";
@@ -143,7 +143,10 @@ async function uploadInputs(jobId: string, images: SourceImage[]): Promise<strin
   return filenames;
 }
 
+/** A name nobody gives a file of their own: it is written over and removed. */
+const INPUT_VIDEO_NAME = "desktop-comfyui-server_input";
 const INPUT_VIDEO_EXTENSIONS: Record<string, string> = {
+  "video/mp4": "mp4",
   "video/webm": "webm",
   "video/quicktime": "mov",
   "video/x-matroska": "mkv",
@@ -156,11 +159,12 @@ const INPUT_VIDEO_EXTENSIONS: Record<string, string> = {
  */
 async function uploadVideo(server: UpstreamServer, claimed: ClaimedJob): Promise<string> {
   const declared = claimed.sourceVideo?.contentType.split(";")[0]?.trim().toLowerCase() ?? "";
+  if (!declared.startsWith("video/")) throw new Error(`the input is not a video: ${declared}`);
   const ext = INPUT_VIDEO_EXTENSIONS[declared];
   const bytes = await fetchSourceVideo(server, claimed.jobId);
   const filename = await uploadInput(
     COMFY_URL,
-    `input_video.${ext ?? "mp4"}`,
+    `${INPUT_VIDEO_NAME}.${ext ?? "mp4"}`,
     ext ? declared : "video/mp4",
     bytes,
   );
@@ -168,13 +172,19 @@ async function uploadVideo(server: UpstreamServer, claimed: ClaimedJob): Promise
   return filename;
 }
 
-/** Remove an input video that has been used. ComfyUI has no request for it. */
-async function removeInput(filename: string): Promise<void> {
+/**
+ * Remove the input video, under whichever extension it was left. ComfyUI has no
+ * request for it. For after a job, and for what a job that was cut off left.
+ */
+export async function removeInputVideo(): Promise<void> {
   const dir = inputDirFor(await loadSettings());
   if (!dir) return;
-  await rm(join(dir, basename(filename)), { force: true }).catch((err: unknown) => {
-    console.error(`[worker] could not remove ${filename}:`, message(err));
-  });
+  for (const ext of Object.values(INPUT_VIDEO_EXTENSIONS)) {
+    const filename = `${INPUT_VIDEO_NAME}.${ext}`;
+    await rm(join(dir, filename), { force: true }).catch((err: unknown) => {
+      console.error(`[worker] could not remove ${filename}:`, message(err));
+    });
+  }
 }
 
 async function sendHeartbeats() {
@@ -349,10 +359,9 @@ async function processServerWorkflowJob(
     workflow: label,
   });
 
-  let videoFilename: string | undefined;
   try {
     const imageFilenames = await uploadInputs(claimed.jobId, claimed.sourceImages);
-    if (claimed.sourceVideo) videoFilename = await uploadVideo(server, claimed);
+    const videoFilename = claimed.sourceVideo ? await uploadVideo(server, claimed) : undefined;
     const result = await runServerWorkflow(spec, { imageFilenames, videoFilename }, (promptId) =>
       markQueued(job, promptId),
     );
@@ -367,7 +376,8 @@ async function processServerWorkflowJob(
     failJob(job, reason);
     await reportFailure(server, claimed.jobId, reason);
   } finally {
-    if (videoFilename) await removeInput(videoFilename);
+    // Also when it failed: ComfyUI may have kept a video whose upload was given up on.
+    if (claimed.sourceVideo) await removeInputVideo();
   }
 }
 

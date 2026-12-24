@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { reloadAgent } from "./agent";
+import { reloadAgent, removeInputVideo } from "./agent";
 import { COMFY_URL } from "./config";
 import { EMPTY_SETTINGS, saveSettings } from "./settings";
 import { toClaimedJob, transferTimeout } from "./upstream";
@@ -26,6 +26,9 @@ let queued: typeof WORKFLOW | null;
 /** What was in ComfyUI's input folder while the run was on. */
 let duringRun: string[];
 let sourceStatus: number;
+let sourceType: string;
+/** ComfyUI keeps the file and then answers with an error. */
+let uploadBreaks: boolean;
 
 async function until(look: () => boolean): Promise<void> {
   const deadline = Date.now() + 8000;
@@ -44,6 +47,8 @@ beforeEach(async () => {
   queued = null;
   duringRun = [];
   sourceStatus = 200;
+  sourceType = "video/webm";
+  uploadBreaks = false;
   let handedOut = false;
 
   comfy = Bun.serve({
@@ -54,6 +59,7 @@ beforeEach(async () => {
       if (pathname === "/upload/image") {
         const file = (await req.formData()).get("image") as File;
         await writeFile(join(comfyDir, "input", file.name), await file.bytes());
+        if (uploadBreaks) return new Response(null, { status: 500 });
         return Response.json({ name: file.name, subfolder: "", type: "input" });
       }
       if (pathname === "/prompt") {
@@ -90,7 +96,7 @@ beforeEach(async () => {
         return Response.json({
           jobId: "job",
           sourceImageBase64: "",
-          sourceVideo: { contentType: "video/webm" },
+          sourceVideo: { contentType: sourceType },
           workflow: { presetId: "u", workflowJson: JSON.stringify(WORKFLOW), triggerWords: null },
         });
       }
@@ -124,10 +130,10 @@ test("an input video goes through ComfyUI and is removed when the run is over", 
 
   expect(features).toEqual(["source-video"]);
   expect(calls).toEqual(["jobs/job/source", "jobs/job/result", "jobs/job/complete"]);
-  expect(queued?.["1"].inputs.file).toBe("input_video.webm");
-  expect(duringRun).toEqual(["input_video.webm"]);
+  expect(queued?.["1"].inputs.file).toBe("desktop-comfyui-server_input.webm");
+  expect(duringRun).toEqual(["desktop-comfyui-server_input.webm"]);
   expect(received).toEqual(RESULT);
-  await until(() => !existsSync(join(comfyDir, "input", "input_video.webm")));
+  await until(() => !existsSync(join(comfyDir, "input", "desktop-comfyui-server_input.webm")));
 }, 10_000);
 
 test("a job whose video cannot be fetched fails before anything runs", async () => {
@@ -135,6 +141,32 @@ test("a job whose video cannot be fetched fails before anything runs", async () 
   await start();
   await until(() => calls.includes("jobs/job/fail"));
   expect(queued).toBeNull();
+});
+
+test("something that is not a video is not fetched", async () => {
+  sourceType = "text/html";
+  await start();
+  await until(() => calls.includes("jobs/job/fail"));
+  expect(calls).not.toContain("jobs/job/source");
+  expect(queued).toBeNull();
+});
+
+test("a video whose upload broke off is removed too", async () => {
+  uploadBreaks = true;
+  await start();
+  await until(() => calls.includes("jobs/job/fail"));
+  expect(queued).toBeNull();
+  await until(() => !existsSync(join(comfyDir, "input", "desktop-comfyui-server_input.webm")));
+});
+
+test("only this app's own leftovers are removed", async () => {
+  const input = join(comfyDir, "input");
+  const theirs = ["input_video.mp4", "mine.webm"];
+  for (const name of [...theirs, "desktop-comfyui-server_input.mkv"]) {
+    await writeFile(join(input, name), "x");
+  }
+  await removeInputVideo();
+  expect((await readdir(input)).sort()).toEqual(theirs);
 });
 
 test("a claim without a video is read as before", () => {

@@ -491,8 +491,8 @@ in the host's log.
 
 An input video does not fit in a claim, so `sourceVideo` only announces it. The
 host fetches it from `/jobs/:jobId/source` (up to 100 MB), puts it in ComfyUI's
-input folder and removes it when the run is over, if it knows where that folder
-is. It is for workflows the server ships. An app without `source-video` in its
+input folder as `desktop-comfyui-server_input.mp4` (or `.webm`, `.mov`, `.mkv`)
+and removes it when the run is over, if it knows where that folder is. It is for workflows the server ships. An app without `source-video` in its
 heartbeat's `features` would run the job without the video, so a server should
 not give it one.
 
