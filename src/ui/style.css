@@ -637,6 +637,10 @@ button.ghost.square svg {
   color: var(--card-foreground);
 }
 
+.panel[hidden],
+.actions[hidden] {
+  display: none;
+}
 .panel-head {
   display: flex;
   align-items: center;
@@ -1054,4 +1058,8 @@ button.ghost.danger:hover:not(:disabled) {
   button:hover:not(:disabled) {
     transform: none;
   }
+}
+
+#env-status:not(:empty) {
+  margin-top: var(--space-2xs);
 }

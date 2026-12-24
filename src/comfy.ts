@@ -1,7 +1,14 @@
 import { CLIENT_ID, isListening, runActivity } from "./progress";
 import type { RunActivity } from "./progress";
 import type { ApiWorkflow } from "./slots";
-import type { ComfyStatusResult, GpuStatus, OutputKind, RunData, RunOutput } from "./types";
+import type {
+  ComfyStatusResult,
+  ComfyVersions,
+  GpuStatus,
+  OutputKind,
+  RunData,
+  RunOutput,
+} from "./types";
 
 type ComfyQueueResponse = {
   queue_running?: unknown[];
@@ -9,6 +16,7 @@ type ComfyQueueResponse = {
 };
 
 type SystemStats = {
+  system?: { comfyui_version?: string; python_version?: string; pytorch_version?: string };
   devices?: {
     name?: string;
     type?: string;
@@ -31,6 +39,23 @@ function firstGpu(stats: SystemStats): GpuStatus | null {
   return { name: device.name ?? "GPU", vramTotal: device.vram_total, vramFree: device.vram_free };
 }
 
+const DOWN: ComfyStatusResult = {
+  comfyStatus: "unavailable",
+  queueRunning: 0,
+  queuePending: 0,
+  gpu: null,
+  versions: {},
+};
+
+function versionsOf({ system }: SystemStats): ComfyVersions {
+  return {
+    comfyui: system?.comfyui_version,
+    // `sys.version` goes on with the compiler and the build date.
+    python: system?.python_version?.split(" ")[0],
+    torch: system?.pytorch_version,
+  };
+}
+
 /** Reachability, queue depth and VRAM, used for heartbeats and the UI header. */
 export async function checkComfy(baseUrl: string): Promise<ComfyStatusResult> {
   try {
@@ -41,7 +66,7 @@ export async function checkComfy(baseUrl: string): Promise<ComfyStatusResult> {
     ]);
 
     if (!statsRes.ok || !queueRes.ok) {
-      return { comfyStatus: "unavailable", queueRunning: 0, queuePending: 0, gpu: null };
+      return DOWN;
     }
 
     const stats = (await statsRes.json()) as SystemStats;
@@ -54,9 +79,10 @@ export async function checkComfy(baseUrl: string): Promise<ComfyStatusResult> {
       queueRunning,
       queuePending,
       gpu: firstGpu(stats),
+      versions: versionsOf(stats),
     };
   } catch {
-    return { comfyStatus: "unavailable", queueRunning: 0, queuePending: 0, gpu: null };
+    return DOWN;
   }
 }
 

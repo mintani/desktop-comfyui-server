@@ -11,6 +11,7 @@ let latest: ComfyStatusResult = {
   queueRunning: 0,
   queuePending: 0,
   gpu: null,
+  versions: {},
 };
 let checkedAt = 0;
 

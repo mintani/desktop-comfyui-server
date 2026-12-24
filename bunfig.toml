@@ -1,0 +1,3 @@
+# Tests write to a temporary folder, not to the checkout.
+[test]
+preload = ["./test/setup.ts"]

@@ -39,12 +39,10 @@ function serve(port: number): Server<unknown> {
   });
 }
 
-let comfy = serve(0);
-const port = comfy.port!;
-const url = `http://127.0.0.1:${port}`;
-
-// `config.ts` reads the address once, when it is first imported.
-process.env.COMFY_URL = url;
+// Chosen in `test/setup.ts`: `config.ts` reads it once, for all test files.
+const url = process.env.COMFY_URL!;
+const port = Number(new URL(url).port);
+let comfy = serve(port);
 const { RunStoppedError, waitForPrompt } = await import("./comfy");
 const { startProgressWatch, stopProgressWatch } = await import("./progress");
 

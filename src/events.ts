@@ -15,7 +15,10 @@ export type UiEventKind =
   | "upstream-up"
   | "comfy-crashed"
   | "comfy-gave-up"
-  | "outputs-trimmed";
+  | "outputs-trimmed"
+  | "models-downloading"
+  | "environment-updated"
+  | "environment-failed";
 
 export type UiEvent = {
   id: number;

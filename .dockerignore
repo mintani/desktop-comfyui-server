@@ -1,0 +1,6 @@
+# Only what the image needs, so no .env, state or key can end up in it.
+*
+!package.json
+!bun.lock
+!src
+!*.lock.json
