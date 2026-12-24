@@ -40,6 +40,8 @@ import {
   fetchManifest,
   getReadyModels,
   isSyncingModels,
+  modelFailures,
+  modelProgress,
   reportObjectInfo,
   syncModels,
 } from "./models";
@@ -201,7 +203,12 @@ async function sendHeartbeats() {
       // What the last beat said, so only a change of state is announced.
       const was = heartbeats.get(server.name)?.ok;
 
-      const environment = await environmentReport(manifests.get(serverKey(server)));
+      const manifest = manifests.get(serverKey(server));
+      const environment = await environmentReport(manifest);
+      const wanted = [
+        ...(manifest?.presets.flatMap(({ models }) => models) ?? []),
+        ...(server.acceptEnvironment ? (manifest?.environment?.lock?.models ?? []) : []),
+      ];
       const ack = await sendHeartbeat(server, {
         ...status,
         // Which preset models this host holds, verified. The server assigns
@@ -210,6 +217,8 @@ async function sendHeartbeats() {
         environment,
         accepting,
         disks,
+        modelFailures: modelFailures(wanted),
+        modelTasks: modelProgress(wanted),
         currentJob:
           inFlight && serverKey(inFlight.server) === serverKey(server) ? inFlight.jobId : null,
       });

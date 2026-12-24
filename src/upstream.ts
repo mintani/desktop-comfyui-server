@@ -29,6 +29,8 @@
 
 import type { DiskSpace } from "./disk-space";
 import type { EnvironmentReport } from "./env/schema";
+import type { ModelFailure } from "./model-failure";
+import type { ModelProgress } from "./models";
 import type { Settings, UpstreamConfig } from "./settings";
 import type {
   ClaimedJob,
@@ -305,6 +307,10 @@ export async function sendHeartbeat(
     accepting?: boolean;
     /** Room on the drives of the models and the results. */
     disks?: DiskSpace[];
+    /** Why models of this server are missing, empty when none failed. */
+    modelFailures?: ModelFailure[];
+    /** The other missing ones, and what is being done about each. */
+    modelTasks?: ModelProgress[];
   },
 ): Promise<HeartbeatAck | null> {
   try {

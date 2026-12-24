@@ -13,6 +13,7 @@
 import { chmod, readFile, writeFile } from "node:fs/promises";
 import { isTimeOfDay } from "./accepting";
 import { JOB_STALL_MS, JOB_TIMEOUT_MS, STATE_FILE } from "./config";
+import { hideFromLog } from "./log-file";
 import { normaliseUpstreamUrl } from "./upstream";
 import type { RunLimits } from "./comfy";
 
@@ -303,12 +304,14 @@ export async function loadSettings(): Promise<Settings> {
   } catch {
     cached = normalise(null);
   }
+  for (const { secret } of cached.upstreams) hideFromLog(secret);
   return cached;
 }
 
 export async function saveSettings(patch: Partial<Settings>): Promise<Settings> {
   const next = { ...(await loadSettings()), ...patch };
   cached = next;
+  for (const { secret } of next.upstreams) hideFromLog(secret);
   // `mode` applies only when the file is created; an existing one keeps its
   // bits, so they are set again after the write.
   await writeFile(STATE_FILE, `${JSON.stringify(next, null, 2)}\n`, { mode: STATE_MODE });
