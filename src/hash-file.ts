@@ -5,9 +5,8 @@ const PIECE_BYTES = 1024 * 1024;
 /**
  * The SHA-256 of a file of any size, holding one piece of it at a time.
  *
- * Not `Bun.file().stream()`: on Windows Bun reads on without waiting for the
- * consumer (seen in 1.3.13), so whatever the hash has not got to yet piles up
- * in memory, and a model can be larger than the memory there is.
+ * Not `Bun.file().stream()`: on Windows Bun 1.3.13 never gives back what it
+ * read that way, so checking 12 GB of models left the app holding 15 GB.
  */
 export async function hashFile(path: string): Promise<string> {
   const hasher = new Bun.CryptoHasher("sha256");
