@@ -24,6 +24,9 @@ enough to stop ComfyUI or stop taking new jobs without opening anything.
 
 - **Your workflows, not bundled ones** — export a workflow from ComfyUI and the
   app reads the graph to find the prompts, seed, length and input image
+- **The same ComfyUI everywhere** — optionally the app installs its own, from a
+  lock that pins ComfyUI, Python, every package and every custom node, and
+  updates or rolls back all of it as one
 - **Runs ComfyUI for you** — one button, with the tail of its output when the
   command is wrong, and a watchdog that restarts a ComfyUI that crashes
 - **Any job server** — the protocol is a handful of HTTP endpoints, documented
@@ -47,7 +50,7 @@ it. It installs for the current user, so there is no admin prompt, and it
 fetches WebView2 if the machine does not already have it.
 
 You also need a [ComfyUI](https://github.com/comfyanonymous/ComfyUI) install —
-the app runs yours, it does not ship one.
+the app runs yours, or [installs one of its own](#a-comfyui-the-app-manages).
 
 Installing is a one-time job: the app checks this repository's releases when it
 starts and once a day after that, asks before installing anything, and restarts
@@ -75,7 +78,7 @@ is inside. What you can check instead:
 ### From source (any OS)
 
 The server runs without the desktop shell. Needs Bun 1.3 or newer and nothing
-else — there are no runtime dependencies.
+else.
 
 ```bash
 bun install
@@ -104,6 +107,9 @@ with comments; the ones you are most likely to touch:
 
 `COMFY_DIR` and the `SERVER_n_*` blocks only seed the settings file. Once you
 save either from the UI the stored value takes over and the variable is ignored.
+
+For a machine without a screen — systemd, Docker, a cloud GPU — see
+[`docs/headless.md`](docs/headless.md).
 
 The desktop app sets `DATA_DIR`, `UI_PORT` and `UI_TOKEN` itself, so these
 matter only when running from source. **Set `UI_TOKEN` before changing
@@ -240,6 +246,33 @@ If ComfyUI is already running when the app starts, that is fine — the app
 notices it and simply does not claim to have started it. Only a ComfyUI the app
 launched can be stopped from the app.
 
+### A ComfyUI the app manages
+
+Under *Environment* on the ComfyUI page, *Managed* makes the app install its own
+ComfyUI beside yours, from a **lock**: one file that names the exact ComfyUI,
+Python, PyTorch, packages, custom nodes and start options. Every machine given
+the same lock runs the same thing, on Windows and Linux.
+
+- The lock comes from a file or URL you name, or from a job server you allow to
+  send one. That is a tick box per server, off by default, because a lock
+  installs custom nodes, and those are programs.
+- An update is built next to what is running, started once to check it, and
+  switched to between jobs. If it does not work the old one stays. *Roll back*
+  returns to the one before.
+- *Repair* rebuilds an environment that something has changed.
+- Your own ComfyUI is not touched, and its models folder can be shared.
+
+Making a lock, on any machine:
+
+```bash
+cp examples/comfy-env.json .                  # a starting point, on CUDA 13
+bun src/index.ts env lock comfy-env.json      # writes comfy-env.lock.json
+bun src/index.ts env install comfy-env.lock.json
+```
+
+[`docs/managed-environment.md`](docs/managed-environment.md) describes the
+files, the update steps, and what guards against a bad lock.
+
 ### Bring your own workflow
 
 In ComfyUI, turn on **Settings → Lite Graph → Enable Dev mode options**, then
@@ -356,11 +389,12 @@ has a reason, `{ "error": "…" }` is the shape the app knows how to show.
 | POST   | `/jobs/:jobId/result`      | the produced file, raw             | any 2xx                                | 120 s   | after a run that made a file  |
 | POST   | `/jobs/:jobId/complete`    | `{ data }` (below)                 | any 2xx                                | 10 s    | after `result`, or at once    |
 | POST   | `/jobs/:jobId/fail`        | `{ reason }`                       | any 2xx                                | 10 s    | when a run gives up           |
+| POST   | `/jobs/:jobId/release`     | `{ reason }`                       | any 2xx, or `404`                      | 3 s     | when shut down during a job   |
 | GET    | `/manifest`                | —                                  | `Manifest` (below), or `404`           | 15 s    | at start, then every 10 min   |
 | PUT    | `/object-info`             | ComfyUI's `/object_info` JSON      | any 2xx, or `404`                      | 60 s    | with the manifest sync        |
 
-`manifest` and `object-info` are optional: a `404` from either is taken as "this
-server does not do that" and nothing is logged. The other six are the protocol;
+`manifest`, `object-info` and `release` are optional: a `404` is taken as "this
+server does not do that". The rest is the protocol;
 without `link` the server can still be added by hand.
 
 ### Heartbeat
@@ -375,9 +409,30 @@ without `link` the server can still be added by hand.
     "vramTotal": 25757220864,       // bytes
     "vramFree": 21474836480
   },
-  "readyModels": ["checkpoints/foo.safetensors"]   // see Manifest; absent from *Test*
+  "readyModels": ["checkpoints/foo.safetensors"],  // see Manifest; absent from *Test*
+  "currentJob": "…",                // the claimed job in progress, or null; absent from *Test*
+  "environment": {                  // what ComfyUI here is made of; absent from *Test*
+    "schemaVersion": 1,
+    "mode": "managed",              // "own" for a ComfyUI the user installed
+    "state": "match",               // unmanaged | waiting | updating | match | drift | failed
+    "wanted": "<lock id>", "current": "<lock id>",   // null when not managed
+    "comfyui": "0.49.0", "python": "3.13.18", "torch": "2.14.1+cu130",
+    "cuda": "13.0", "driver": "580.65.06",
+    "memory": { "total": 34359738368, "free": 21474836480 },   // bytes
+    "customNodes": [{ "name": "…", "commit": "…" }],
+    "blockedPresets": [             // presets from the manifest not to send here
+      { "id": "h3", "reason": "missing-nodes", "nodes": ["MiniMaxH3ImageToVideo"] }
+    ]
+  }
 }
 ```
+
+`environment` has a [JSON Schema](schemas/environment-report.schema.json); its
+fields are explained in
+[`docs/managed-environment.md`](docs/managed-environment.md#report). A server
+should leave a preset in `blockedPresets` to another machine. A job assigned to
+this host that `currentJob` does not name, some time after the claim, was lost
+in a restart and can go back in the queue.
 
 Heartbeats keep going whatever the run mode says, so the server always sees
 whether the host is alive; the mode only decides whether `claim` is called. The
@@ -472,12 +527,17 @@ a server never sees a job stay assigned forever.
 
 `/fail` carries `{ "reason": "<message>" }`, the same text the Runs page shows.
 
+`/release` means the opposite of a failure: the machine is being shut down with
+the job unfinished, nothing is wrong with the job, and it should go back in the
+queue.
+
 ### Manifest
 
 A server that wants jobs to run against particular model files can publish
 them. The host downloads what it lacks into ComfyUI's `models/<dest>/<filename>`,
 verifies the SHA-256, and from then on lists that model in every heartbeat's
-`readyModels` as `"<dest>/<filename>"`. A server can use that list to hand a
+`readyModels` as `"<dest>/<filename>"`, unless
+the running ComfyUI answers `/models/<dest>` without it. A server can use that list to hand a
 preset only to hosts that hold its models.
 
 ```jsonc
@@ -492,15 +552,39 @@ preset only to hosts that hold its models.
           "url": "https://…/foo.safetensors",
           "sha256": "<64 hex chars>",
           "sizeBytes": 2132625894,
-          "dest": "checkpoints"           // a folder directly under models/
+          "dest": "checkpoints",          // a folder directly under models/
+          "minComfyui": "0.38.0",         // optional: the first ComfyUI that loads it
+          "minCuda": "13.0"               // optional: the PyTorch build it needs
         }
-      ]
+      ],
+      "requires": {                       // optional, every field too
+        "environment": true,              // the environment below
+        "nodes": ["MiniMaxH3ImageToVideo"],
+        "comfyui": "0.38.0",
+        "cuda": "13.0"
+      }
     }
-  ]
+  ],
+  "environment": {                        // optional
+    "required": true,                     // for every job from this server
+    "lock": { /* see docs/managed-environment.md */ }
+  }
 }
 ```
 
-`filename` and `dest` must be single path segments; anything with a separator
+A host that lacks what `requires`, `minComfyui` or `minCuda` ask for lists the
+preset in the heartbeat's `blockedPresets`. With `environment.required`, a host
+on any other environment claims nothing. The lock is installed only where the
+user allowed this server to send one.
+
+In the portable bundle
+that is `ComfyUI/models`, the folder it reads. A file another models folder on
+the machine already has is checked and reused instead of downloaded. A `sha256`
+that changes under the same name replaces the file; one the app did not put
+there is kept beside it as `<name>.replaced-…`. The old file stays in use until
+the new one is complete and checked. A download is given up on when nothing has
+arrived for a minute, however long it takes as a whole. `filename` and
+`dest` must be single path segments; anything with a separator
 or made of dots is rejected. `PUT /object-info` follows the same sync and
 carries ComfyUI's `/object_info` verbatim (several megabytes), only when its
 content changed, so a server can build a workflow editor's node palette from
@@ -587,6 +671,10 @@ JSON unless noted. Anything not listed is `404`.
 | POST   | `/api/upstreams/test`      | `UpstreamInput`                                      | `{ ok, ms, pendingJobs?, error? }`         | one heartbeat, now                                           |
 | POST   | `/api/link`                | `{ url, code }`                                      | `{ upstreams, hostName, replaced }`        | `url` must start with `http://` or `https://`                |
 | POST   | `/api/settings`            | `{ comfyDir?, comfyCommand?, outputCleanupDays?, jobTimeoutMinutes?, jobStallMinutes? }` | `{ settings }` | only the fields sent change; a limit is 1–10080, or `null` for the default |
+| POST   | `/api/environment`         | `{ mode?, lockSource?, modelsDir?, args? }`          | `{ environment }`                          | `mode` is `"own"` or `"managed"`; `409` to change it while ComfyUI runs |
+| POST   | `/api/environment/retry`   | —                                                    | `{ ok: true }`                             | looks at the lock now, tries a failed one again; `409` while updating |
+| POST   | `/api/environment/repair`  | —                                                    | `{ ok: true }`                             | rebuilds the current lock; `409` while updating              |
+| POST   | `/api/environment/rollback` | —                                                   | `{ ok: true }`                             | after the running job; `409` with nothing to go back to      |
 | POST   | `/api/comfy/start`         | —                                                    | `{ ok: true }`                             | error when already running or unconfigured                   |
 | POST   | `/api/comfy/stop`          | —                                                    | `{ ok: true }`                             | `500` on failure                                             |
 | POST   | `/api/interrupt`           | —                                                    | `{ ok: true }`                             | forwards to ComfyUI; `502` when it does not answer           |
@@ -614,6 +702,16 @@ JSON unless noted. Anything not listed is `404`.
     managed: boolean; pid: number | null; startedAt: number | null;
     error: string | null; log: string[];     // last 40 lines of ComfyUI's output
     command: string; dir: string;
+  };
+  environment: {
+    mode: "own" | "managed"; lockSource: string; modelsDir: string; args: string;
+    report: EnvironmentReport;               // as in the heartbeat, without blockedPresets
+    step: "python" | "packages" | "sources" | "waiting" | "checking" | "switching" | null;
+    name: string | null; lockedAt: string | null; canRollBack: boolean; dir: string;
+    models: { dir: string; known: string[];
+              tasks: { key: string; state: "waiting" | "checking" | "downloading" | "failed";
+                       bytes: number; received: number; reason?: string }[];     // not in place yet
+              unread: string[] };            // here, but ComfyUI reads another folder
   };
   workflows: WorkflowSummary[];
   workflowDir: string;
@@ -647,9 +745,9 @@ WorkflowSlots   = { images: Slot[]; positive: Slot | null; negative: Slot | null
 Slot            = { nodeId: string; input: string; label: string };
 
 UpstreamInput   = { id?: string; name?: string; url?: string; hostId?: string;
-                    secret?: string; enabled?: boolean };
+                    secret?: string; enabled?: boolean; acceptEnvironment?: boolean };
 PublicUpstream  = { id: string; name: string; url: string; hostId: string;
-                    enabled: boolean; hasSecret: boolean };   // the secret itself is never returned
+                    enabled: boolean; acceptEnvironment: boolean; hasSecret: boolean };   // the secret itself is never returned
 
 AcceptState     = { accepting: boolean; blockedBy: "mode" | "paused" | "schedule" | null;
                     pausedUntil: number | null;
@@ -666,7 +764,8 @@ RunData         = { nodeId: string; label: string; values: Record<string, unknow
 
 UiEvent         = { id: number; at: number;
                     kind: "job-failed" | "upstream-down" | "upstream-up" | "comfy-crashed"
-                        | "comfy-gave-up" | "outputs-trimmed";
+                        | "comfy-gave-up" | "outputs-trimmed"
+                        | "models-downloading" | "environment-updated" | "environment-failed";
                     params: Record<string, string> };
 ```
 
@@ -750,7 +849,9 @@ tab; the installers come back as workflow artifacts instead.
 bun run dev           # reload on change
 bun run check         # oxlint + oxfmt
 bun run check-types   # tsc --noEmit
-bun test              # against a stand-in for ComfyUI
+bun test              # no network, a stand-in for ComfyUI
+bun run test:e2e own  # a real ComfyUI on the CPU; see test/e2e/environment.ts
+bun run schemas       # after changing src/env/schema.ts
 ```
 
 Work starts from an issue and lands on `dev`; `main` holds what has been

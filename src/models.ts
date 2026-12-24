@@ -1,7 +1,15 @@
-import { mkdir, rename, rm, stat } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { copyFile, link, lstat, mkdir, open, rename, rm, stat, statfs } from "node:fs/promises";
+import type { FileHandle } from "node:fs/promises";
+import { join } from "node:path";
+import { knownModelsDirs, modelsDirFor } from "./comfy-dirs";
+import { MODEL_STALL_MS } from "./config";
+import { isPortableName, lockId, parseLock } from "./env/schema";
+import { pushEvent } from "./events";
+import { formatBytes } from "./outputs";
+import { publicReason } from "./redact";
 import { loadSettings } from "./settings";
 import { isPrivateHost, readJson } from "./upstream";
+import type { Lock } from "./env/schema";
 import type { UpstreamServer } from "./upstream";
 
 /**
@@ -14,9 +22,8 @@ import type { UpstreamServer } from "./upstream";
  * that hold everything the preset needs, so a missing model never turns into
  * a failed run.
  *
- * The models directory comes from the ComfyUI directory in settings
- * (`<comfyDir>/models`), or `COMFY_MODELS_DIR` when set. With neither, sync
- * stays off and everything else works as before.
+ * `comfy-dirs.ts` says which directory that is. Without one, sync stays off
+ * and everything else works as before.
  */
 
 /** Verified-hash ledger, so a restart does not re-hash tens of gigabytes. */
@@ -28,18 +35,33 @@ export type ManifestModel = {
   sha256: string;
   sizeBytes: number;
   dest: string;
+  minComfyui?: string;
+  minCuda?: string;
+};
+
+/** What a preset needs besides its models. */
+export type PresetNeeds = {
+  environment: boolean;
+  nodes: string[];
+  /** Lowest versions: what the preset asks for, and each of its models. */
+  comfyui: string[];
+  cuda: string[];
+};
+
+/** The environment a server wants its machines to run. */
+export type OfferedEnvironment = {
+  /** Every job from this server needs it. */
+  required: boolean;
+  lockId: string | null;
+  lock: Lock | null;
+  /** Why the lock cannot be used. */
+  error?: string;
 };
 
 export type Manifest = {
-  presets: Array<{ id: string; name: string; models: ManifestModel[] }>;
+  presets: Array<{ id: string; name: string; models: ManifestModel[]; needs: PresetNeeds }>;
+  environment?: OfferedEnvironment;
 };
-
-async function modelsDir(): Promise<string> {
-  const override = process.env.COMFY_MODELS_DIR;
-  if (override) return resolve(override);
-  const settings = await loadSettings();
-  return settings.comfyDir ? join(settings.comfyDir, "models") : "";
-}
 
 /** "dest/filename" — the key readiness is reported and judged by. */
 function keyOf(model: ManifestModel): string {
@@ -48,8 +70,15 @@ function keyOf(model: ManifestModel): string {
 
 // The server validates too, but this side writes to the filesystem, so it
 // guards itself: names with separators or dots-only could point outside models/.
+const refusedNames = new Set<string>();
+
 function isSafeName(value: string): boolean {
-  return value.length > 0 && !/[/\\]/.test(value) && value !== ".." && value !== ".";
+  if (isPortableName(value)) return true;
+  if (!refusedNames.has(value)) {
+    refusedNames.add(value);
+    console.warn(`[models] left out: ${JSON.stringify(value)} cannot be a file name everywhere`);
+  }
+  return false;
 }
 
 /**
@@ -93,8 +122,34 @@ function isManifestModel(value: unknown, server: UpstreamServer): value is Manif
   );
 }
 
-/** A manifest is a list of files; anything past this is not one. */
-const MANIFEST_LIMIT = 1024 * 1024;
+/** A list of files and one lock; anything past this is neither. */
+const MANIFEST_LIMIT = 4 * 1024 * 1024;
+
+function toNeeds(value: unknown, models: ManifestModel[]): PresetNeeds {
+  const { environment, nodes, comfyui, cuda } = (value ?? {}) as Record<string, unknown>;
+  const versions = (...given: unknown[]) =>
+    given.filter((one): one is string => typeof one === "string" && /^\d+(\.\d+)*$/.test(one));
+  return {
+    environment: environment === true,
+    nodes: Array.isArray(nodes)
+      ? nodes.filter((node): node is string => typeof node === "string")
+      : [],
+    comfyui: versions(comfyui, ...models.map((model) => model.minComfyui)),
+    cuda: versions(cuda, ...models.map((model) => model.minCuda)),
+  };
+}
+
+function toOffer(value: unknown): OfferedEnvironment | undefined {
+  if (typeof value !== "object" || value === null) return undefined;
+  const { required, lock: raw } = value as Record<string, unknown>;
+  try {
+    const lock = parseLock(raw);
+    return { required: required === true, lockId: lockId(lock), lock };
+  } catch (err) {
+    const error = err instanceof Error ? err.message : String(err);
+    return { required: required === true, lockId: null, lock: null, error };
+  }
+}
 
 export async function fetchManifest(server: UpstreamServer): Promise<Manifest | null> {
   try {
@@ -112,7 +167,10 @@ export async function fetchManifest(server: UpstreamServer): Promise<Manifest | 
       }
       return null;
     }
-    const body = (await readJson(res, MANIFEST_LIMIT)) as { presets?: unknown };
+    const body = (await readJson(res, MANIFEST_LIMIT)) as {
+      presets?: unknown;
+      environment?: unknown;
+    };
     if (!Array.isArray(body.presets)) return null;
     const presets = body.presets.flatMap((preset) => {
       if (typeof preset !== "object" || preset === null) return [];
@@ -121,9 +179,9 @@ export async function fetchManifest(server: UpstreamServer): Promise<Manifest | 
       const models = Array.isArray(p.models)
         ? p.models.filter((model): model is ManifestModel => isManifestModel(model, server))
         : [];
-      return [{ id: p.id, name: p.name, models }];
+      return [{ id: p.id, name: p.name, models, needs: toNeeds(p.requires, models) }];
     });
-    return { presets };
+    return { presets, environment: toOffer(body.environment) };
   } catch (err) {
     console.error(
       `[models] ${server.name} manifest error:`,
@@ -140,13 +198,25 @@ export async function fetchManifest(server: UpstreamServer): Promise<Manifest | 
 // The ledger keeps mtime as well as the hash: a file replaced in place with the
 // same size still moves its mtime, so tampering or partial writes get caught
 // without re-hashing everything at every boot.
-type VerifiedEntry = { sha256: string; mtimeMs: number };
+type VerifiedEntry = {
+  sha256: string;
+  mtimeMs: number;
+  /**
+   * The size of a file this app downloaded. Without it the file is the user's,
+   * or was noted by a version of the app that did not tell the two apart.
+   */
+  downloadedSize?: number;
+};
 type VerifiedState = Record<string, VerifiedEntry>;
 
 function isVerifiedEntry(value: unknown): value is VerifiedEntry {
   if (typeof value !== "object" || value === null) return false;
   const entry = value as Record<string, unknown>;
-  return typeof entry.sha256 === "string" && typeof entry.mtimeMs === "number";
+  return (
+    typeof entry.sha256 === "string" &&
+    typeof entry.mtimeMs === "number" &&
+    ["undefined", "number"].includes(typeof entry.downloadedSize)
+  );
 }
 
 async function loadState(dir: string): Promise<VerifiedState> {
@@ -180,69 +250,310 @@ async function hashFile(path: string): Promise<string> {
 // Sync
 // ---------------------------------------------------------------------------
 
-/** Keys of models held and verified. The heartbeat sends this as-is. */
-const ready = new Set<string>();
+/** Models held and verified, by key, with their hash. The heartbeat sends the keys. */
+const ready = new Map<string, string>();
+/** The directory `ready` is about. */
+let readyDir = "";
 
 export function getReadyModels(): string[] {
-  return [...ready].sort();
+  return [...ready.keys()].filter((key) => !unread.has(key)).sort();
 }
 
-let syncing = false;
+/** Held and verified, but in a folder the running ComfyUI does not look in. */
+const unread = new Set<string>();
+
+export function getUnreadModels(): string[] {
+  return [...unread].sort();
+}
+
+/** What ComfyUI lists in every folder. A file of another kind is not judged by it. */
+const LISTED = /\.(safetensors|sft|ckpt|pt|pt2|pth|bin|pkl)$/i;
+/** Folders ComfyUI lists under a newer name. */
+const RENAMED: Record<string, string> = { unet: "diffusion_models", clip: "text_encoders" };
+
+/**
+ * Ask ComfyUI whether it sees the models held here. Its loaders accept only what
+ * is in these lists, so a file missing from one fails every job that uses it. A
+ * folder ComfyUI has no list for, or cannot answer about now, stays as it was.
+ */
+export async function checkModelsAreRead(comfyUrl: string): Promise<void> {
+  const byFolder = Map.groupBy(
+    [...ready.keys()].filter((key) => LISTED.test(key)),
+    (key) => key.slice(0, key.indexOf("/")),
+  );
+  await Promise.all(
+    [...byFolder].map(async ([dest, keys]) => {
+      const folder = encodeURIComponent(RENAMED[dest] ?? dest);
+      const listed = await fetch(`${comfyUrl}/models/${folder}`, {
+        signal: AbortSignal.timeout(5000),
+      })
+        .then((res) => (res.ok ? res.json() : null))
+        .catch(() => null);
+      if (!Array.isArray(listed)) return;
+
+      const names = new Set<unknown>(listed);
+      for (const key of keys) {
+        if (names.has(key.slice(dest.length + 1))) unread.delete(key);
+        else if (!unread.has(key)) {
+          unread.add(key);
+          console.warn(`[models] ComfyUI does not list ${key}, it reads another models folder`);
+        }
+      }
+    }),
+  );
+}
+
+const wantedBy: Record<"environment" | "servers", ManifestModel[]> = {
+  environment: [],
+  servers: [],
+};
+/** Whether anyone still asks for this very version. */
+function isWanted(model: ManifestModel): boolean {
+  return [...wantedBy.environment, ...wantedBy.servers].some(
+    (one) => one.sha256 === model.sha256 && keyOf(one) === keyOf(model),
+  );
+}
+
+/**
+ * Stop fetching what one side asked for, a download under way included. What is
+ * already in place stays.
+ */
+export function dropModels(from: "environment" | "servers"): void {
+  wantedBy[from] = [];
+  for (const [key, { state }] of tasks) {
+    const asked = [...wantedBy.environment, ...wantedBy.servers].some((one) => keyOf(one) === key);
+    if (!asked && (state === "waiting" || state === "failed")) tasks.delete(key);
+  }
+}
+
+let syncing = Promise.resolve();
+/** The run that has not begun yet, if there is one. */
+let queued: Promise<void> | null = null;
+let waiting = 0;
 let warnedNoDir = false;
 
 /**
- * The manifest says how big the file is, and the download is held to that: a
- * server that keeps sending past it is not sending the model, and would fill
- * the disk before the hash check ever ran.
+ * Fetch a model into `into` and check it. The manifest says how big the file is,
+ * and the download is held to that: a server that keeps sending past it is not
+ * sending the model, and would fill the disk before the hash check ever ran.
+ *
+ * There is no limit on the whole, which a large file on a slow line would hit
+ * however well it is going, but on how long nothing may arrive.
  */
-async function downloadModel(model: ManifestModel, target: string): Promise<void> {
-  const tmp = `${target}.part`;
-  const res = await fetch(model.url, {
-    signal: AbortSignal.timeout(30 * 60_000),
-    redirect: "follow",
-  });
-  if (!res.ok || !res.body) throw new Error(`download failed: HTTP ${res.status}`);
+async function downloadModel(
+  model: ManifestModel,
+  into: string,
+  onProgress: (received: number) => void,
+): Promise<void> {
+  const silence = new AbortController();
+  const giveUp = () =>
+    silence.abort(new Error(`nothing arrived for ${Math.round(MODEL_STALL_MS / 1000)} s`));
+  let timer = setTimeout(giveUp, MODEL_STALL_MS);
 
-  const declared = Number(res.headers.get("content-length"));
-  if (Number.isFinite(declared) && declared > 0 && declared !== model.sizeBytes) {
-    throw new Error(`size mismatch: server says ${declared} bytes, manifest ${model.sizeBytes}`);
-  }
-
-  // Hash while downloading; writing tens of gigabytes and then reading them
-  // back to hash would double the disk traffic.
-  const hasher = new Bun.CryptoHasher("sha256");
-  const writer = Bun.file(tmp).writer();
-  let written = 0;
+  // Whatever an earlier run left could be longer, or a link to another file.
+  await rm(into, { force: true });
+  let file: FileHandle | null = null;
   try {
+    const res = await fetch(model.url, { signal: silence.signal, redirect: "follow" });
+    if (!res.ok || !res.body) throw new Error(`download failed: HTTP ${res.status}`);
+
+    const declared = Number(res.headers.get("content-length"));
+    if (Number.isFinite(declared) && declared > 0 && declared !== model.sizeBytes) {
+      throw new Error(`size mismatch: server says ${declared} bytes, manifest ${model.sizeBytes}`);
+    }
+
+    // Hash while downloading; writing tens of gigabytes and then reading them
+    // back to hash would double the disk traffic.
+    const hasher = new Bun.CryptoHasher("sha256");
+    // Not `Bun.file().writer()`, which says nothing about a write that failed.
+    file = await open(into, "w");
+    let written = 0;
     for await (const chunk of res.body) {
+      clearTimeout(timer);
+      timer = setTimeout(giveUp, MODEL_STALL_MS);
       written += chunk.byteLength;
       if (written > model.sizeBytes) {
         throw new Error(`more than the ${model.sizeBytes} bytes the manifest promised`);
       }
       hasher.update(chunk);
-      writer.write(chunk);
+      for (let at = 0; at < chunk.byteLength; ) {
+        at += (await file.write(chunk, at)).bytesWritten;
+      }
+      onProgress(written);
     }
-    await writer.end();
+    clearTimeout(timer);
+    await file.sync();
+    await file.close();
+    file = null;
+
+    if (written !== model.sizeBytes) {
+      throw new Error(`download ended at ${written} of ${model.sizeBytes} bytes`);
+    }
+    const digest = hasher.digest("hex");
+    if (digest !== model.sha256) {
+      throw new Error(`sha256 mismatch (got ${digest.slice(0, 12)}…, ${written} bytes)`);
+    }
   } catch (err) {
     try {
-      await writer.end();
+      await file?.close();
     } catch {
       // Already failing; the partial file is what matters, and it goes next.
     }
-    await rm(tmp, { force: true });
+    await rm(into, { force: true });
+    throw silence.signal.aborted ? silence.signal.reason : err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Say so before a download that cannot fit, rather than fill the disk each time. */
+async function checkFreeSpace(dir: string, bytes: number): Promise<void> {
+  const { bavail, bsize } = await statfs(dir);
+  const free = bavail * bsize;
+  if (free < bytes) {
+    throw new Error(`needs ${formatBytes(bytes)} of disk space, ${formatBytes(free)} is free`);
+  }
+}
+
+/** Unchanged since this app downloaded it, so nobody's work is lost with it. */
+async function isOurDownload(path: string, noted: VerifiedEntry | undefined): Promise<boolean> {
+  const found = await lstat(path);
+  return found.isFile() && found.size === noted?.downloadedSize && found.mtimeMs === noted.mtimeMs;
+}
+
+/**
+ * Put a finished, checked file where the model belongs. This is the only place
+ * an existing model is touched. One this app downloaded is replaced; any other
+ * is the user's, and stays beside the new one under another name.
+ */
+async function putInPlace(
+  finished: string,
+  target: string,
+  noted: VerifiedEntry | undefined,
+): Promise<void> {
+  const taken = (await lstat(target).catch(() => null)) !== null;
+  if (!taken || (await isOurDownload(target, noted))) {
+    await rename(finished, target);
+    return;
+  }
+  const aside = `${target}.replaced-${Date.now()}`;
+  await rename(target, aside);
+  console.warn(`[models] ${target} was not downloaded by this app, kept as ${aside}`);
+  try {
+    await rename(finished, target);
+  } catch (err) {
+    await rename(aside, target);
     throw err;
   }
-  if (written !== model.sizeBytes) {
-    await rm(tmp, { force: true });
-    throw new Error(`download ended at ${written} of ${model.sizeBytes} bytes`);
+}
+
+/** True while models are being checked or downloaded. */
+export function isSyncingModels(): boolean {
+  return waiting > 0;
+}
+
+/** A model that is not in place yet, and how that is going. */
+export type ModelTask = {
+  /** "dest/filename". */
+  key: string;
+  state: "waiting" | "checking" | "downloading" | "failed";
+  bytes: number;
+  received: number;
+  /** Why it failed. It is tried again with the next sync. */
+  reason?: string;
+};
+
+const tasks = new Map<string, ModelTask>();
+let announced = "";
+
+/** The models still missing, for the page. */
+export function modelTasks(): ModelTask[] {
+  return [...tasks.values()];
+}
+
+async function sizeOf(path: string): Promise<number | null> {
+  const found = await stat(path).catch(() => null);
+  return found?.isFile() ? found.size : null;
+}
+
+/** The same file in another models folder of this machine, judged by its size. */
+async function findElsewhere(model: ManifestModel, others: string[]): Promise<string | null> {
+  for (const other of others) {
+    const path = join(other, model.dest, model.filename);
+    if ((await sizeOf(path)) === model.sizeBytes) return path;
+  }
+  return null;
+}
+
+/**
+ * List what is missing, and say how much is about to be downloaded before it
+ * starts: with the wrong folder set, that is tens of gigabytes a second time.
+ */
+async function planTasks(
+  dir: string,
+  wanted: Map<string, ManifestModel>,
+  others: string[],
+): Promise<void> {
+  tasks.clear();
+  const downloads: string[] = [];
+  let total = 0;
+  for (const [key, model] of wanted) {
+    if (ready.get(key) === model.sha256) continue;
+    if ((await sizeOf(join(dir, model.dest, model.filename))) === model.sizeBytes) continue;
+    tasks.set(key, { key, state: "waiting", bytes: model.sizeBytes, received: 0 });
+    if (await findElsewhere(model, others)) continue;
+    downloads.push(key);
+    total += model.sizeBytes;
   }
 
-  const digest = hasher.digest("hex");
-  if (digest !== model.sha256) {
-    await rm(tmp, { force: true });
-    throw new Error(`sha256 mismatch (got ${digest.slice(0, 12)}…, ${written} bytes)`);
-  }
-  await rename(tmp, target);
+  const what = `${dir}\n${downloads.join("\n")}`;
+  // Failed downloads are tried again every few minutes; once is enough.
+  if (downloads.length === 0 || what === announced) return;
+  announced = what;
+
+  const size = formatBytes(total);
+  console.log(`[models] ${downloads.length} file(s), ${size}, to download into ${dir}`);
+  pushEvent("models-downloading", { files: String(downloads.length), size, dir });
+}
+
+/**
+ * Take a file this machine already has instead of downloading it again. The
+ * original stays. A hard link costs no space; on another drive it is a copy.
+ */
+async function reuseFile(source: string, model: ManifestModel, into: string): Promise<boolean> {
+  if ((await hashFile(source)) !== model.sha256) return false;
+  await rm(into, { force: true });
+  await link(source, into).catch(() => copyFile(source, into));
+  return true;
+}
+
+/**
+ * Say which models one side wants, and fetch what is missing. Runs one after
+ * another, over everything both sides want: a file they disagree about would
+ * otherwise be replaced back and forth.
+ */
+export function syncModels(
+  from: "environment" | "servers",
+  models: ManifestModel[],
+): Promise<void> {
+  wantedBy[from] = models;
+  // One that has not begun yet will see this too. A download can outlast many
+  // calls, and one run for each would never catch up.
+  if (queued) return queued;
+
+  waiting += 1;
+  queued = syncing = syncing
+    .then(() => {
+      queued = null;
+      return syncNow();
+    })
+    .catch((err: unknown) => {
+      console.error("[models] sync failed:", err instanceof Error ? err.message : err);
+    })
+    .finally(() => {
+      waiting -= 1;
+    });
+  return syncing;
 }
 
 /**
@@ -251,9 +562,8 @@ async function downloadModel(model: ManifestModel, target: string): Promise<void
  * parallel downloads only make failures harder to attribute. One failure
  * does not stop the rest.
  */
-export async function syncModels(manifests: Manifest[]): Promise<void> {
-  if (syncing) return;
-  const dir = await modelsDir();
+async function syncNow(): Promise<void> {
+  const dir = modelsDirFor(await loadSettings());
   if (!dir) {
     if (!warnedNoDir) {
       warnedNoDir = true;
@@ -261,80 +571,110 @@ export async function syncModels(manifests: Manifest[]): Promise<void> {
     }
     return;
   }
-  syncing = true;
-  try {
-    // Merge manifests from every upstream. On a key collision with a different
-    // hash the first one wins — one path can only hold one file.
-    const wanted = new Map<string, ManifestModel>();
-    for (const manifest of manifests) {
-      for (const preset of manifest.presets) {
-        for (const model of preset.models) {
-          const key = keyOf(model);
-          const existing = wanted.get(key);
-          if (existing && existing.sha256 !== model.sha256) {
-            console.error(`[models] conflicting sha256 for ${key} — keeping the first one seen`);
-            continue;
-          }
-          wanted.set(key, model);
+  if (dir !== readyDir) {
+    ready.clear();
+    unread.clear();
+    readyDir = dir;
+  }
+  // On a key collision with a different hash the first one wins — one path can
+  // only hold one file.
+  const wanted = new Map<string, ManifestModel>();
+  for (const model of [...wantedBy.environment, ...wantedBy.servers]) {
+    const key = keyOf(model);
+    const existing = wanted.get(key);
+    if (existing && existing.sha256 !== model.sha256) {
+      console.error(`[models] conflicting sha256 for ${key} — keeping the first one seen`);
+      continue;
+    }
+    wanted.set(key, model);
+  }
+  const others = knownModelsDirs(await loadSettings()).filter((place) => place !== dir);
+  await planTasks(dir, wanted, others);
+
+  const state = await loadState(dir);
+
+  for (const [key, model] of wanted) {
+    if (ready.get(key) === model.sha256) continue;
+    if (!isWanted(model)) continue;
+    // A new file under a known name: not there until it has been fetched.
+    ready.delete(key);
+    const destDir = join(dir, model.dest);
+    const target = join(destDir, model.filename);
+    const finished = `${target}.part-done`;
+    const task: ModelTask = { key, state: "checking", bytes: model.sizeBytes, received: 0 };
+    try {
+      await mkdir(destDir, { recursive: true });
+
+      const existing = await stat(target).catch(() => null);
+      let noted = state[key];
+      if (existing?.size === model.sizeBytes) {
+        if (noted?.mtimeMs !== existing.mtimeMs) {
+          // No note, or an outdated one: hash it once and record it.
+          console.log(`[models] verifying ${key} (${existing.size} bytes)`);
+          tasks.set(key, task);
+          noted = { sha256: await hashFile(target), mtimeMs: existing.mtimeMs };
+          state[key] = noted;
+          await saveState(dir, state);
+        }
+        if (noted.sha256 === model.sha256) {
+          ready.set(key, model.sha256);
+          tasks.delete(key);
+          // Another version that was fetched but never took this one's place.
+          await rm(finished, { force: true });
+          continue;
         }
       }
-    }
-    if (wanted.size === 0) return;
+      if (existing) console.log(`[models] ${key} is another version, fetching the one wanted`);
 
-    const state = await loadState(dir);
-
-    for (const [key, model] of wanted) {
-      if (ready.has(key)) continue;
-      const destDir = join(dir, model.dest);
-      const target = join(destDir, model.filename);
-      try {
-        await mkdir(destDir, { recursive: true });
-
-        const existing = await stat(target).catch(() => null);
-        if (existing) {
-          const noted = state[key];
-          // Size, noted hash and mtime all line up: nothing to re-read.
-          if (
-            existing.size === model.sizeBytes &&
-            noted?.sha256 === model.sha256 &&
-            noted.mtimeMs === existing.mtimeMs
-          ) {
-            ready.add(key);
-            continue;
-          }
-          // Right size but no (or stale) note: hash it once and record it.
-          if (existing.size === model.sizeBytes) {
-            console.log(`[models] verifying ${key} (${existing.size} bytes)`);
-            const digest = await hashFile(target);
-            if (digest === model.sha256) {
-              state[key] = { sha256: digest, mtimeMs: existing.mtimeMs };
-              await saveState(dir, state);
-              ready.add(key);
-              continue;
-            }
-            console.error(`[models] ${key} hash mismatch — re-downloading`);
-          } else {
-            console.error(
-              `[models] ${key} size mismatch (${existing.size} != ${model.sizeBytes}) — re-downloading`,
-            );
-          }
-          await rm(target, { force: true });
-          delete state[key];
-        }
-
+      // The model in use stays until the new one is complete and checked. A
+      // finished file is kept when it cannot be put in place, as Windows refuses
+      // while ComfyUI has the old one open.
+      tasks.set(key, task);
+      let downloadedSize: number | undefined;
+      const source = await findElsewhere(model, others);
+      if (
+        (await sizeOf(finished)) === model.sizeBytes &&
+        (await hashFile(finished)) === model.sha256
+      ) {
+        console.log(`[models] ${key} was downloaded before`);
+        downloadedSize = model.sizeBytes;
+      } else if (source && (await reuseFile(source, model, finished))) {
+        console.log(`[models] ${key} taken from ${source}`);
+      } else {
         console.log(`[models] downloading ${key} (${model.sizeBytes} bytes)`);
-        await downloadModel(model, target);
-        const downloaded = await stat(target);
-        state[key] = { sha256: model.sha256, mtimeMs: downloaded.mtimeMs };
-        await saveState(dir, state);
-        ready.add(key);
-        console.log(`[models] ${key} ready`);
-      } catch (err) {
-        console.error(`[models] ${key} failed:`, err instanceof Error ? err.message : err);
+        task.state = "downloading";
+        const partial = `${target}.part`;
+        await checkFreeSpace(destDir, model.sizeBytes);
+        await downloadModel(model, partial, (received) => {
+          if (!isWanted(model)) throw new Error("not wanted any more");
+          task.received = received;
+        });
+        await rename(partial, finished);
+        downloadedSize = model.sizeBytes;
       }
+      // What was hashed is what arrived; this is what the disk kept of it.
+      const kept = await sizeOf(finished);
+      if (kept !== model.sizeBytes) {
+        await rm(finished, { force: true });
+        throw new Error(`only ${kept ?? 0} of ${model.sizeBytes} bytes were written`);
+      }
+      await putInPlace(finished, target, noted);
+      const { mtimeMs } = await stat(target);
+      state[key] = { sha256: model.sha256, mtimeMs, downloadedSize };
+      await saveState(dir, state);
+      ready.set(key, model.sha256);
+      console.log(`[models] ${key} ready`);
+      tasks.delete(key);
+    } catch (err) {
+      if (!isWanted(model)) {
+        console.log(`[models] ${key} is not wanted any more`);
+        tasks.delete(key);
+        continue;
+      }
+      const reason = publicReason(err).slice(0, 300);
+      console.error(`[models] ${key} failed: ${reason}`);
+      tasks.set(key, { ...task, state: "failed", reason });
     }
-  } finally {
-    syncing = false;
   }
 }
 

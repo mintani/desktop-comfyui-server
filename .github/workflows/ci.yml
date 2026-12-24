@@ -81,5 +81,9 @@ jobs:
       - name: Build the sidecar
         run: bun run build:sidecar
 
+      # The paths, links and archives of a managed ComfyUI differ on Windows.
+      - name: Test
+        run: bun test
+
       - name: Clippy
         run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings

@@ -11,13 +11,20 @@ export type GpuStatus = {
   vramFree: number;
 };
 
+/** What ComfyUI says it is made of. */
+export type ComfyVersions = { comfyui?: string; python?: string; torch?: string };
+
 export type ComfyStatusResult = {
   comfyStatus: ComfyStatus;
   queueRunning: number;
   queuePending: number;
   /** `null` when ComfyUI is unreachable or reported no GPU device. */
   gpu: GpuStatus | null;
+  versions: ComfyVersions;
 };
+
+/** The part of the status a heartbeat has always carried. */
+export type HostStatus = Omit<ComfyStatusResult, "versions">;
 
 export type OutputKind = "image" | "video" | "audio" | "file";
 

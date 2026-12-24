@@ -6,7 +6,7 @@
  * page (or seed them with `SERVER_n_*` in `.env`) and the agent additionally
  * claims queued jobs from them, asking the highest-priority server first.
  *
- * The protocol is five endpoints under `/api/internal/hosts/:hostId`, all
+ * The protocol is six endpoints under `/api/internal/hosts/:hostId`, all
  * authenticated with `Authorization: Bearer <secret>`:
  *
  * - `POST /heartbeat`                 — report ComfyUI status, may return `{ pendingJobs }`
@@ -14,6 +14,7 @@
  * - `POST /jobs/:jobId/result`        — upload the produced file as the raw body
  * - `POST /jobs/:jobId/complete`      — mark done, with `{ data }`: what the run reported besides files
  * - `POST /jobs/:jobId/fail`          — mark failed with `{ reason }`
+ * - `POST /jobs/:jobId/release`       — hand a claimed job back, optional
  *
  * Linking adds one more, outside the per-host block and unauthenticated
  * because the code it takes is itself the credential:
@@ -25,10 +26,11 @@
  * names, or the page the user is looking at.
  */
 
+import type { EnvironmentReport } from "./env/schema";
 import type { Settings, UpstreamConfig } from "./settings";
 import type {
   ClaimedJob,
-  ComfyStatusResult,
+  HostStatus,
   RunData,
   RunParams,
   ServerWorkflow,
@@ -42,6 +44,8 @@ export type UpstreamServer = {
   url: string;
   hostId: string;
   secret: string;
+  /** Its ComfyUI environment may be installed here. */
+  acceptEnvironment?: boolean;
 };
 
 // ---------------------------------------------------------------------------
@@ -139,6 +143,7 @@ function toServer(config: UpstreamConfig): UpstreamServer {
     url: config.url.replace(/\/$/, ""),
     hostId: config.hostId,
     secret: config.secret,
+    acceptEnvironment: config.acceptEnvironment,
   };
 }
 
@@ -266,7 +271,12 @@ function toAck(body: unknown): HeartbeatAck {
 
 export async function sendHeartbeat(
   server: UpstreamServer,
-  status: ComfyStatusResult & { readyModels?: string[] },
+  status: HostStatus & {
+    readyModels?: string[];
+    environment?: EnvironmentReport;
+    /** The claimed job this machine is on. A job it does not name was lost. */
+    currentJob?: string | null;
+  },
 ): Promise<HeartbeatAck | null> {
   try {
     const res = await fetch(
@@ -311,7 +321,7 @@ const REASON_LIMIT = 120;
  */
 export async function testUpstream(
   server: UpstreamServer,
-  status: ComfyStatusResult,
+  status: HostStatus,
 ): Promise<UpstreamTest> {
   const started = Date.now();
 
@@ -513,6 +523,28 @@ export async function reportComplete(
     },
   );
   if (!res.ok) throw new Error(`complete rejected: HTTP ${res.status}`);
+}
+
+/**
+ * Hand a job back unfinished, because this machine is being shut down. Nothing
+ * is wrong with the job, so failing it would be a lie. Servers without the
+ * endpoint answer 404 and find out from the missing heartbeats instead.
+ */
+export async function releaseJob(server: UpstreamServer, jobId: string): Promise<void> {
+  try {
+    const res = await fetch(
+      `${server.url}/api/internal/hosts/${encodePath(server.hostId, "jobs", jobId, "release")}`,
+      {
+        method: "POST",
+        headers: authHeaders(server),
+        body: JSON.stringify({ reason: "shutting down" }),
+        signal: AbortSignal.timeout(3000),
+      },
+    );
+    console.log(`[release] job ${jobId}: HTTP ${res.status}`);
+  } catch (err) {
+    console.error(`[release] ${server.name} error:`, err instanceof Error ? err.message : err);
+  }
 }
 
 /**

@@ -1,17 +1,23 @@
 import { mkdir } from "node:fs/promises";
-import { startAgent, stopAgent } from "./agent";
-import { startComfyWatch, stopComfy } from "./comfy-process";
-import { COMFY_URL, DATA_DIR, UI_ENABLED, WORKFLOW_DIR } from "./config";
+import { releaseInFlight, startAgent, stopAgent } from "./agent";
+import { startComfy, startComfyWatch, stopComfy } from "./comfy-process";
+import { COMFY_AUTOSTART, COMFY_URL, DATA_DIR, UI_ENABLED, WORKFLOW_DIR } from "./config";
+import { runEnvCommand } from "./env/cli";
+import { startEnvironment, stopEnvironment } from "./env/manager";
+import { releaseOwnership } from "./env/store";
+import { killHelpers } from "./env/uv";
 import { loadJobs } from "./jobs";
 import { startOutputWatch } from "./outputs";
 import { startProgressWatch, stopProgressWatch } from "./progress";
 import { loadSettings } from "./settings";
-import { startStatusPolling } from "./status";
+import { refreshStatus, startStatusPolling } from "./status";
 import { startUi } from "./ui/server";
 import { activeUpstreams, isPrivateHost } from "./upstream";
 import { activeWorkflowName, listWorkflowNames } from "./workflow";
 
 const STATUS_POLL_MS = 5000;
+
+if (process.argv[2] === "env") process.exit(await runEnvCommand(process.argv.slice(3)));
 
 // The desktop app hands over a directory that has never been used before, so
 // nothing here can assume the places it writes to already exist.
@@ -57,6 +63,18 @@ if (UI_ENABLED) {
   console.log(`[boot] Management UI on http://${server.hostname}:${server.port}`);
 }
 
+if (settings.environment.mode === "managed") {
+  console.log("[boot] ComfyUI is managed by this app");
+} else if (COMFY_AUTOSTART && settings.mode !== "paused") {
+  if ((await refreshStatus()).comfyStatus === "unavailable") {
+    await startComfy().catch((err: unknown) => {
+      console.error("[boot] cannot start ComfyUI:", err instanceof Error ? err.message : err);
+    });
+  }
+}
+
+startEnvironment();
+
 const upstreams = activeUpstreams(settings);
 if (upstreams.length > 0) {
   for (const server of upstreams) console.log(`[boot] Upstream:  ${server.name} (${server.url})`);
@@ -65,15 +83,24 @@ if (upstreams.length > 0) {
   console.log("[boot] No upstream servers configured — running standalone (UI only)");
 }
 
-function shutdown() {
+let shuttingDown = false;
+
+async function shutdown() {
+  if (shuttingDown) return;
+  shuttingDown = true;
   stopAgent();
+  stopEnvironment();
   clearInterval(statusTimer);
   clearInterval(comfyWatch);
   clearInterval(outputWatch);
   stopProgressWatch();
-  void stopComfy();
+  killHelpers();
+  // First, because a cloud machine being taken away may leave only seconds.
+  await releaseInFlight();
+  await stopComfy();
+  await releaseOwnership();
   process.exit(0);
 }
 
-process.on("SIGTERM", shutdown);
-process.on("SIGINT", shutdown);
+process.on("SIGTERM", () => void shutdown());
+process.on("SIGINT", () => void shutdown());

@@ -13,46 +13,9 @@
  * absence proves nothing.
  */
 
-import { COMFY_URL } from "./config";
+import { objectInfo } from "./object-info";
 import { loadWorkflow } from "./workflow";
 import type { Slot, WorkflowSlots } from "./slots";
-
-type InputSpec = unknown[];
-
-type ObjectInfo = Record<
-  string,
-  {
-    input?: {
-      required?: Record<string, InputSpec>;
-      optional?: Record<string, InputSpec>;
-    };
-  }
->;
-
-/**
- * `/object_info` is megabytes and changes only when models or nodes are
- * installed, so one minute of reuse spares ComfyUI without going stale enough
- * to mislead anyone.
- */
-const OBJECT_INFO_TTL_MS = 60_000;
-
-let cached: { at: number; info: ObjectInfo } | null = null;
-
-async function objectInfo(): Promise<ObjectInfo> {
-  if (cached && Date.now() - cached.at < OBJECT_INFO_TTL_MS) return cached.info;
-
-  let res: Response;
-  try {
-    res = await fetch(`${COMFY_URL}/object_info`, { signal: AbortSignal.timeout(30_000) });
-  } catch {
-    throw new Error("ComfyUI is not answering — start it before checking");
-  }
-  if (!res.ok) throw new Error(`ComfyUI /object_info failed: HTTP ${res.status}`);
-
-  const info = (await res.json()) as ObjectInfo;
-  cached = { at: Date.now(), info };
-  return info;
-}
 
 function slotRefs(slots: WorkflowSlots): Set<string> {
   const refs = new Set<string>();

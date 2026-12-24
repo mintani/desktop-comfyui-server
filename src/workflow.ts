@@ -2,6 +2,7 @@ import { readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { collectData, collectOutputs, queuePrompt, waitForPrompt } from "./comfy";
 import { COMFY_URL, WORKFLOW_DIR } from "./config";
+import { missingNodes } from "./object-info";
 import { loadSettings, runLimits, saveSettings } from "./settings";
 import { applyOverrides, detectSlots, parseApiWorkflow, readNumber } from "./slots";
 import type { ApiWorkflow, Slot, SlotOverrides, WorkflowSlots } from "./slots";
@@ -276,6 +277,13 @@ async function runPrompt(
   workflow: ApiWorkflow,
   onQueued?: (promptId: string) => void,
 ): Promise<RunResult> {
+  // ComfyUI would refuse it too, but with an error that takes some reading.
+  const classes = Object.values(workflow).map((node) => node.class_type);
+  const missing = await missingNodes(classes).catch(() => []);
+  if (missing.length > 0) {
+    throw new Error(`this ComfyUI does not have the nodes ${missing.join(", ")}`);
+  }
+
   const promptId = await queuePrompt(COMFY_URL, workflow);
   onQueued?.(promptId);
 
