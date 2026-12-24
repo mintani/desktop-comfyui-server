@@ -2,7 +2,7 @@ import { copyFile, link, lstat, mkdir, open, rename, rm, stat, statfs } from "no
 import type { FileHandle } from "node:fs/promises";
 import { join } from "node:path";
 import { knownModelsDirs, modelsDirFor } from "./comfy-dirs";
-import { MODEL_STALL_MS } from "./config";
+import { DOWNLOAD_PIECE_BYTES, MODEL_STALL_MS } from "./config";
 import { isPortableName, lockId, parseLock } from "./env/schema";
 import { pushEvent } from "./events";
 import { hashFile } from "./hash-file";
@@ -333,6 +333,53 @@ let queued: Promise<void> | null = null;
 let waiting = 0;
 let warnedNoDir = false;
 
+/** What of a file a response carries: a piece, or all of it from a server that has no pieces. */
+function checkSize(res: Response, model: ManifestModel, from: number): void {
+  const [, start, total] =
+    /^bytes (\d+)-\d+\/(\d+|\*)$/.exec(res.headers.get("content-range") ?? "") ?? [];
+  if (res.status === 206 && Number(start) !== from) {
+    throw new Error("the server sent another part of the file than the one asked for");
+  }
+  const said = Number(res.status === 206 ? total : res.headers.get("content-length"));
+  if (Number.isFinite(said) && said > 0 && said !== model.sizeBytes) {
+    throw new Error(`size mismatch: server says ${said} bytes, manifest ${model.sizeBytes}`);
+  }
+}
+
+/**
+ * The bytes of a model in order, asked for piece by piece. `fetch` takes in
+ * whatever the server sends, however far behind the reader is, so a whole model
+ * asked for at once can end up in memory. The next piece is not asked for until
+ * the reader is done with the last one.
+ *
+ * The pieces after the first come from where the first was redirected to. That
+ * link may expire before the end, and then the way there is asked for again.
+ */
+async function* readModel(model: ManifestModel, signal: AbortSignal): AsyncGenerator<Uint8Array> {
+  let url = model.url;
+  for (let from = 0; from < model.sizeBytes; ) {
+    const to = Math.min(from + DOWNLOAD_PIECE_BYTES, model.sizeBytes) - 1;
+    const headers = { Range: `bytes=${from}-${to}`, "Accept-Encoding": "identity" };
+    const res = await fetch(url, { headers, signal, redirect: "follow" });
+    if (!res.ok || !res.body) {
+      if (url === model.url) throw new Error(`download failed: HTTP ${res.status}`);
+      url = model.url;
+      continue;
+    }
+    if (from > 0 && res.status !== 206) throw new Error("the server stopped sending in parts");
+    checkSize(res, model, from);
+
+    const start = from;
+    for await (const chunk of res.body) {
+      from += chunk.byteLength;
+      yield chunk;
+    }
+    if (res.status !== 206) return;
+    if (from === start) throw new Error(`download ended at ${from} of ${model.sizeBytes} bytes`);
+    url = res.url || model.url;
+  }
+}
+
 /**
  * Fetch a model into `into` and check it. The manifest says how big the file is,
  * and the download is held to that: a server that keeps sending past it is not
@@ -346,32 +393,24 @@ async function downloadModel(
   into: string,
   onProgress: (received: number) => void,
 ): Promise<void> {
-  const silence = new AbortController();
+  const stop = new AbortController();
   const giveUp = () =>
-    silence.abort(new Error(`nothing arrived for ${Math.round(MODEL_STALL_MS / 1000)} s`));
+    stop.abort(new Error(`nothing arrived for ${Math.round(MODEL_STALL_MS / 1000)} s`));
   let timer = setTimeout(giveUp, MODEL_STALL_MS);
 
   // Whatever an earlier run left could be longer, or a link to another file.
   await rm(into, { force: true });
   let file: FileHandle | null = null;
   try {
-    const res = await fetch(model.url, { signal: silence.signal, redirect: "follow" });
-    if (!res.ok || !res.body) throw new Error(`download failed: HTTP ${res.status}`);
-
-    const declared = Number(res.headers.get("content-length"));
-    if (Number.isFinite(declared) && declared > 0 && declared !== model.sizeBytes) {
-      throw new Error(`size mismatch: server says ${declared} bytes, manifest ${model.sizeBytes}`);
-    }
-
     // Hash while downloading; writing tens of gigabytes and then reading them
     // back to hash would double the disk traffic.
     const hasher = new Bun.CryptoHasher("sha256");
-    // Not `Bun.file().writer()`, which says nothing about a write that failed.
-    file = await open(into, "w");
     let written = 0;
-    for await (const chunk of res.body) {
+    for await (const chunk of readModel(model, stop.signal)) {
       clearTimeout(timer);
       timer = setTimeout(giveUp, MODEL_STALL_MS);
+      // Not `Bun.file().writer()`, which says nothing about a write that failed.
+      file ??= await open(into, "w");
       written += chunk.byteLength;
       if (written > model.sizeBytes) {
         throw new Error(`more than the ${model.sizeBytes} bytes the manifest promised`);
@@ -383,8 +422,8 @@ async function downloadModel(
       onProgress(written);
     }
     clearTimeout(timer);
-    await file.sync();
-    await file.close();
+    await file?.sync();
+    await file?.close();
     file = null;
 
     if (written !== model.sizeBytes) {
@@ -395,13 +434,16 @@ async function downloadModel(
       throw new Error(`sha256 mismatch (got ${digest.slice(0, 12)}…, ${written} bytes)`);
     }
   } catch (err) {
+    const reason = stop.signal.aborted ? stop.signal.reason : err;
+    // A response that is only let go of goes on arriving, all of it.
+    stop.abort();
     try {
       await file?.close();
     } catch {
       // Already failing; the partial file is what matters, and it goes next.
     }
     await rm(into, { force: true });
-    throw silence.signal.aborted ? silence.signal.reason : err;
+    throw reason;
   } finally {
     clearTimeout(timer);
   }

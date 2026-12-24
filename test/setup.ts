@@ -10,6 +10,7 @@ process.env.COMFY_URL = `http://127.0.0.1:${probe.port}`;
 await probe.stop(true);
 
 process.env.MODEL_STALL_MS = "600";
+process.env.DOWNLOAD_PIECE_BYTES = String(1024 * 1024);
 process.env.HEARTBEAT_INTERVAL_MS = "50";
 process.env.POLL_INTERVAL_MS = "50";
 process.env.UI_PORT = "0";
