@@ -412,6 +412,9 @@ without `link` the server can still be added by hand.
   "readyModels": ["checkpoints/foo.safetensors"],  // see Manifest; absent from *Test*
   "currentJob": "…",                // the claimed job in progress, or null; absent from *Test*
   "accepting": true,                // false while the mode, a pause or the hours hold jobs back; absent from *Test*
+  "disks": [                        // bytes; one entry for each drive, empty when no folder is set; absent from *Test*
+    { "uses": ["models", "outputs"], "total": 2000398934016, "free": 512110190592 }
+  ],
   "environment": {                  // what ComfyUI here is made of; absent from *Test*
     "schemaVersion": 1,
     "mode": "managed",              // "own" for a ComfyUI the user installed
@@ -427,6 +430,10 @@ without `link` the server can still be added by hand.
   }
 }
 ```
+
+`disks` is the room left where models go and where ComfyUI writes its results:
+two entries when those are on different drives. Paths and drive names stay on
+this machine.
 
 `environment` has a [JSON Schema](schemas/environment-report.schema.json); its
 fields are explained in

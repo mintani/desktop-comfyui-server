@@ -26,6 +26,7 @@
  * names, or the page the user is looking at.
  */
 
+import type { DiskSpace } from "./disk-space";
 import type { EnvironmentReport } from "./env/schema";
 import type { Settings, UpstreamConfig } from "./settings";
 import type {
@@ -288,6 +289,8 @@ export async function sendHeartbeat(
     currentJob?: string | null;
     /** Whether jobs are claimed at the moment: the mode, a pause and the daily window. */
     accepting?: boolean;
+    /** Room on the drives of the models and the results. */
+    disks?: DiskSpace[];
   },
 ): Promise<HeartbeatAck | null> {
   try {

@@ -13,6 +13,7 @@ import {
   RETRY_DELAY_MS,
   UPDATE_CHECK_INTERVAL_MS,
 } from "./config";
+import { diskSpace } from "./disk-space";
 import { beginWork, endWork } from "./env/gate";
 import { claimBlock, environmentReport, isUpdating, offerLocks } from "./env/manager";
 import { pushEvent } from "./events";
@@ -143,7 +144,9 @@ async function sendHeartbeats() {
   const { versions: _versions, ...status } = await refreshStatus();
   await checkModelsAreRead(COMFY_URL);
   const readyModels = getReadyModels();
-  const { accepting } = acceptState(await loadSettings());
+  const settings = await loadSettings();
+  const { accepting } = acceptState(settings);
+  const disks = await diskSpace(settings);
 
   await Promise.all(
     upstreams.map(async (server) => {
@@ -158,6 +161,7 @@ async function sendHeartbeats() {
         readyModels,
         environment,
         accepting,
+        disks,
         currentJob:
           inFlight && serverKey(inFlight.server) === serverKey(server) ? inFlight.jobId : null,
       });
