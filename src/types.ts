@@ -103,7 +103,7 @@ export type JobRecord = {
 /**
  * A workflow shipped inside the claim itself by the upstream server. The JSON is
  * API format; placeholders (`__INPUT_IMAGE__` and `__INPUT_IMAGE_2__` …,
- * `__TRIGGER_WORDS__`, `__SEED__`) are substituted here before queueing.
+ * `__INPUT_VIDEO__`, `__TRIGGER_WORDS__`, `__SEED__`) are substituted here before queueing.
  */
 export type ServerWorkflow = {
   presetId: string;
@@ -123,6 +123,8 @@ export type ClaimedJob = {
   userId: string;
   /** In the order the workflow's image loaders take them; empty for none. */
   sourceImages: SourceImage[];
+  /** Set when there is an input video, which is fetched on its own. */
+  sourceVideo?: { contentType: string };
   /** Optional per-job overrides; upstreams that don't send these get defaults. */
   params?: RunParams;
   /**

@@ -6,11 +6,12 @@
  * page (or seed them with `SERVER_n_*` in `.env`) and the agent additionally
  * claims queued jobs from them, asking the highest-priority server first.
  *
- * The protocol is six endpoints under `/api/internal/hosts/:hostId`, all
+ * The protocol is seven endpoints under `/api/internal/hosts/:hostId`, all
  * authenticated with `Authorization: Bearer <secret>`:
  *
  * - `POST /heartbeat`                 — report ComfyUI status, may return `{ pendingJobs, manifestVersion }`
  * - `POST /jobs/claim`                — take the next job, or 204 when idle
+ * - `GET /jobs/:jobId/source`         — the input video, for a claim that announced one
  * - `POST /jobs/:jobId/result`        — upload the produced file as the raw body
  * - `POST /jobs/:jobId/complete`      — mark done, with `{ data }`: what the run reported besides files
  * - `POST /jobs/:jobId/fail`          — mark failed with `{ reason }`
@@ -156,13 +157,15 @@ function toServer(config: UpstreamConfig): UpstreamServer {
 const SMALL_BODY_LIMIT = 64 * 1024;
 /** A claim holds its input images as base64; this allows for a couple of large ones. */
 const CLAIM_BODY_LIMIT = 64 * 1024 * 1024;
+/** As much as ComfyUI takes in one upload unless it was started with another limit. */
+const SOURCE_VIDEO_LIMIT = 100 * 1024 * 1024;
 
 /**
- * Parse a JSON body no larger than `limit` bytes. `res.json()` on its own would
+ * Read a body no larger than `limit` bytes. `res.json()` and the like would
  * read whatever the server chose to send; a hostile or broken one could take
  * the process down with a single response.
  */
-export async function readJson(res: Response, limit: number): Promise<unknown> {
+async function readBytes(res: Response, limit: number): Promise<Buffer> {
   const declared = Number(res.headers.get("content-length"));
   if (Number.isFinite(declared) && declared > limit) {
     throw new Error(`response too large (${declared} bytes)`);
@@ -176,7 +179,12 @@ export async function readJson(res: Response, limit: number): Promise<unknown> {
     if (size > limit) throw new Error(`response too large (over ${limit} bytes)`);
     chunks.push(chunk);
   }
-  return JSON.parse(new TextDecoder().decode(Buffer.concat(chunks)));
+  return Buffer.concat(chunks);
+}
+
+/** Parse a JSON body no larger than `limit` bytes. */
+export async function readJson(res: Response, limit: number): Promise<unknown> {
+  return JSON.parse(new TextDecoder().decode(await readBytes(res, limit)));
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -252,6 +260,12 @@ export async function claimLinkCode(url: string, code: string): Promise<LinkedHo
 // Heartbeat
 // ---------------------------------------------------------------------------
 
+/**
+ * What a server may only send to an app that says it can take it. An older app
+ * would run such a job without the part it does not know.
+ */
+const FEATURES = ["source-video"];
+
 function authHeaders(server: UpstreamServer): Record<string, string> {
   return {
     "Content-Type": "application/json",
@@ -299,7 +313,7 @@ export async function sendHeartbeat(
       {
         method: "POST",
         headers: authHeaders(server),
-        body: JSON.stringify(status),
+        body: JSON.stringify({ ...status, features: FEATURES }),
         signal: AbortSignal.timeout(10_000),
       },
     );
@@ -346,7 +360,7 @@ export async function testUpstream(
       {
         method: "POST",
         headers: authHeaders(server),
-        body: JSON.stringify(status),
+        body: JSON.stringify({ ...status, features: FEATURES }),
         signal: AbortSignal.timeout(10_000),
       },
     );
@@ -427,6 +441,14 @@ function toSourceImages(body: Record<string, unknown>): SourceImage[] {
   return image ? [{ base64: image, contentType }] : [];
 }
 
+function toSourceVideo(value: unknown): ClaimedJob["sourceVideo"] {
+  if (value === undefined || value === null) return undefined;
+  if (!isRecord(value)) throw new Error("sourceVideo is not an object");
+  const contentType = optionalString(value.contentType);
+  if (!contentType) throw new Error("sourceVideo.contentType is not a string");
+  return { contentType };
+}
+
 /**
  * Narrow a claim to the shape this side runs. Throws on anything that is not a
  * job, so a server that sends nonsense is logged rather than obeyed.
@@ -449,6 +471,7 @@ export function toClaimedJob(body: unknown): ClaimedJob {
     jobId,
     userId: optionalString(body.userId) ?? "",
     sourceImages,
+    sourceVideo: toSourceVideo(body.sourceVideo),
     params: toParams(body.params),
     workflow,
   };
@@ -477,6 +500,34 @@ export async function claimJob(server: UpstreamServer): Promise<ClaimedJob | nul
   }
 }
 
+/** Below this a connection counts as broken, not as slow. */
+const SLOWEST_BYTES_PER_MS = 64;
+const TRANSFER_BASE_MS = 120_000;
+
+/** How long a file may take to get across: two minutes, and more for what is large. */
+export function transferTimeout(bytes: number): number {
+  return TRANSFER_BASE_MS + Math.ceil(bytes / SLOWEST_BYTES_PER_MS);
+}
+
+/** Fetch the input video of a claimed job. */
+export async function fetchSourceVideo(server: UpstreamServer, jobId: string): Promise<Buffer> {
+  const res = await fetch(
+    `${server.url}/api/internal/hosts/${encodePath(server.hostId, "jobs", jobId, "source")}`,
+    {
+      headers: { Authorization: `Bearer ${server.secret}` },
+      signal: AbortSignal.timeout(transferTimeout(SOURCE_VIDEO_LIMIT)),
+    },
+  );
+  if (!res.ok) throw new Error(`fetching the input video failed: HTTP ${res.status}`);
+  return readBytes(res, SOURCE_VIDEO_LIMIT);
+}
+
+/** The size of a file ComfyUI serves, or 0 when it does not say. */
+async function sizeOf(fileUrl: string): Promise<number> {
+  const res = await fetch(fileUrl, { method: "HEAD", signal: AbortSignal.timeout(10_000) });
+  return Number(res.headers.get("content-length")) || 0;
+}
+
 /**
  * Stream the produced file from ComfyUI up to the job server, without holding
  * it in memory on the way: a video runs to gigabytes. The host never holds
@@ -487,7 +538,9 @@ export async function uploadResult(
   jobId: string,
   fileUrl: string,
 ): Promise<void> {
-  const fileRes = await fetch(fileUrl, { signal: AbortSignal.timeout(60_000) });
+  // One limit for both ends, because the file is read from one as it goes to the other.
+  const signal = AbortSignal.timeout(transferTimeout(await sizeOf(fileUrl).catch(() => 0)));
+  const fileRes = await fetch(fileUrl, { signal });
   if (!fileRes.ok || !fileRes.body) {
     throw new Error(`fetching the output failed: HTTP ${fileRes.status}`);
   }
@@ -504,7 +557,7 @@ export async function uploadResult(
         ...(contentLength ? { "Content-Length": contentLength } : {}),
       },
       body: fileRes.body,
-      signal: AbortSignal.timeout(120_000),
+      signal,
     },
   );
   if (!res.ok) {
