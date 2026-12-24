@@ -330,14 +330,17 @@ export async function runWorkflow(
  *
  * - "__INPUT_IMAGE__"   → the first input image's filename, as uploaded;
  *   "__INPUT_IMAGE_2__", "__INPUT_IMAGE_3__" … the ones after it
+ * - "__INPUT_VIDEO__"   → the input video's filename, as uploaded
  * - "__TRIGGER_WORDS__" → the preset's trigger words (empty when null)
  * - "__SEED__"          → a random seed (number)
  */
+export type InputFiles = { imageFilenames: string[]; videoFilename?: string };
+
 const INPUT_IMAGE_PLACEHOLDER = /^__INPUT_IMAGE(?:_(\d+))?__$/;
 
 function substitutePlaceholders(
   workflow: ApiWorkflow,
-  imageFilenames: string[],
+  { imageFilenames, videoFilename }: InputFiles,
   triggerWords: string | null,
 ): void {
   const seed = Math.floor(Math.random() * 2 ** 32);
@@ -350,6 +353,8 @@ function substitutePlaceholders(
         // fails on a file that does not exist rather than running on the wrong one.
         const filename = imageFilenames[image[1] ? Number(image[1]) - 1 : 0];
         if (filename !== undefined) node.inputs[name] = filename;
+      } else if (value === "__INPUT_VIDEO__") {
+        if (videoFilename !== undefined) node.inputs[name] = videoFilename;
       } else if (value === "__SEED__") {
         node.inputs[name] = seed;
       } else if (typeof value === "string" && value.includes("__TRIGGER_WORDS__")) {
@@ -366,7 +371,7 @@ function substitutePlaceholders(
  */
 export async function runServerWorkflow(
   spec: ServerWorkflow,
-  imageFilenames: string[],
+  files: InputFiles,
   onQueued?: (promptId: string) => void,
 ): Promise<RunResult> {
   let workflow: ApiWorkflow;
@@ -378,6 +383,6 @@ export async function runServerWorkflow(
       { cause: err },
     );
   }
-  substitutePlaceholders(workflow, imageFilenames, spec.triggerWords);
+  substitutePlaceholders(workflow, files, spec.triggerWords);
   return runPrompt(workflow, onQueued);
 }

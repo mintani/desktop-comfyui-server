@@ -386,7 +386,8 @@ has a reason, `{ "error": "…" }` is the shape the app knows how to show.
 | POST   | `/api/internal/hosts/link` | `{ code }`                         | `{ hostId, hostSecret, hostName? }`    | 15 s    | once, from *Link*             |
 | POST   | `/heartbeat`               | `HostStatus` (below)               | `{ pendingJobs?, manifestVersion? }`   | 10 s    | every 30 s, and from *Test*   |
 | POST   | `/jobs/claim`              | —                                  | `ClaimedJob` (below), or `204` if idle | 10 s    | every 5 s while accepting     |
-| POST   | `/jobs/:jobId/result`      | the produced file, raw             | any 2xx                                | 120 s   | after a run that made a file  |
+| GET    | `/jobs/:jobId/source`      | —                                  | the input video, raw                   | 30 min  | when the claim has `sourceVideo` |
+| POST   | `/jobs/:jobId/result`      | the produced file, raw             | any 2xx                                | 120 s, and 16 s for each MB | after a run that made a file  |
 | POST   | `/jobs/:jobId/complete`    | `{ data }` (below)                 | any 2xx                                | 10 s    | after `result`, or at once    |
 | POST   | `/jobs/:jobId/fail`        | `{ reason }`                       | any 2xx                                | 10 s    | when a run gives up           |
 | POST   | `/jobs/:jobId/release`     | `{ reason }`                       | any 2xx, or `404`                      | 3 s     | when shut down during a job   |
@@ -412,6 +413,7 @@ without `link` the server can still be added by hand.
   "readyModels": ["checkpoints/foo.safetensors"],  // see Manifest; absent from *Test*
   "currentJob": "…",                // the claimed job in progress, or null; absent from *Test*
   "accepting": true,                // false while the mode, a pause or the hours hold jobs back; absent from *Test*
+  "features": ["source-video"],     // what this app can take besides images and text
   "environment": {                  // what ComfyUI here is made of; absent from *Test*
     "schemaVersion": 1,
     "mode": "managed",              // "own" for a ComfyUI the user installed
@@ -453,6 +455,9 @@ whether the host is alive; the mode only decides whether `claim` is called, and
   ],
   "sourceImageBase64": "…",              // the one-image form; "" for no input image
   "sourceImageContentType": "image/png", // both ignored when sourceImages is present
+  "sourceVideo": {                       // optional; only for an app with "source-video" in features
+    "contentType": "video/mp4"
+  },
   "params": {                            // optional; every field optional
     "positivePrompt": "…",
     "negativePrompt": "…",
@@ -473,7 +478,7 @@ whether the host is alive; the mode only decides whether `claim` is called, and
   string; before it is queued the host replaces the literal input values
   `"__INPUT_IMAGE__"` (the first input image's filename as uploaded, with
   `"__INPUT_IMAGE_2__"`, `"__INPUT_IMAGE_3__"` … for the ones after it),
-  `"__SEED__"` (a random seed) and every occurrence of `__TRIGGER_WORDS__`
+  `"__INPUT_VIDEO__"` (the input video's), `"__SEED__"` (a random seed) and every occurrence of `__TRIGGER_WORDS__`
   inside a string (`triggerWords`, or empty when `null`). `params` is ignored
   for these.
 
@@ -483,6 +488,13 @@ take them, or — for a single image — as the `sourceImageBase64` /
 one or the other. Each is uploaded to ComfyUI's input folder and written into
 the matching loader. An image with no loader to go to is dropped, with a note
 in the host's log.
+
+An input video does not fit in a claim, so `sourceVideo` only announces it. The
+host fetches it from `/jobs/:jobId/source` (up to 100 MB), puts it in ComfyUI's
+input folder as `desktop-comfyui-server_input.mp4` (or `.webm`, `.mov`, `.mkv`)
+and removes it when the run is over, if it knows where that folder is. It is for workflows the server ships. An app without `source-video` in its
+heartbeat's `features` would run the job without the video, so a server should
+not give it one.
 
 `params` fields are written into the slots detected in a local workflow; a field
 whose slot the workflow lacks is dropped. `seconds` becomes a frame count using

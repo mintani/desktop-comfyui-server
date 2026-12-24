@@ -1,5 +1,5 @@
 import { mkdir } from "node:fs/promises";
-import { releaseInFlight, startAgent, stopAgent } from "./agent";
+import { releaseInFlight, removeInputVideo, startAgent, stopAgent } from "./agent";
 import { startComfy, startComfyWatch, stopComfy } from "./comfy-process";
 import { COMFY_AUTOSTART, COMFY_URL, DATA_DIR, UI_ENABLED, WORKFLOW_DIR } from "./config";
 import { runEnvCommand } from "./env/cli";
@@ -75,6 +75,9 @@ if (settings.environment.mode === "managed") {
 
 startEnvironment();
 
+// What a job left behind when the app was killed in the middle of it.
+await removeInputVideo();
+
 const upstreams = activeUpstreams(settings);
 if (upstreams.length > 0) {
   for (const server of upstreams) console.log(`[boot] Upstream:  ${server.name} (${server.url})`);
@@ -98,6 +101,8 @@ async function shutdown() {
   // First, because a cloud machine being taken away may leave only seconds.
   await releaseInFlight();
   await stopComfy();
+  // Not before: Windows keeps a file that ComfyUI has open.
+  await removeInputVideo();
   await releaseOwnership();
   process.exit(0);
 }
