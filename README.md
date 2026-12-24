@@ -411,6 +411,7 @@ without `link` the server can still be added by hand.
   },
   "readyModels": ["checkpoints/foo.safetensors"],  // see Manifest; absent from *Test*
   "currentJob": "…",                // the claimed job in progress, or null; absent from *Test*
+  "accepting": true,                // false while the mode, a pause or the hours hold jobs back; absent from *Test*
   "environment": {                  // what ComfyUI here is made of; absent from *Test*
     "schemaVersion": 1,
     "mode": "managed",              // "own" for a ComfyUI the user installed
@@ -435,8 +436,8 @@ this host that `currentJob` does not name, some time after the claim, was lost
 in a restart and can go back in the queue.
 
 Heartbeats keep going whatever the run mode says, so the server always sees
-whether the host is alive; the mode only decides whether `claim` is called. The
-answer's `pendingJobs`, if present, is shown in the UI.
+whether the host is alive; the mode only decides whether `claim` is called, and
+`accepting` says so. The answer's `pendingJobs`, if present, is shown in the UI.
 
 ### Claim
 

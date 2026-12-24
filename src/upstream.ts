@@ -286,6 +286,8 @@ export async function sendHeartbeat(
     environment?: EnvironmentReport;
     /** The claimed job this machine is on. A job it does not name was lost. */
     currentJob?: string | null;
+    /** Whether jobs are claimed at the moment: the mode, a pause and the daily window. */
+    accepting?: boolean;
   },
 ): Promise<HeartbeatAck | null> {
   try {
