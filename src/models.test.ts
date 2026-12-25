@@ -258,6 +258,17 @@ test("model names Windows cannot hold are left out of a manifest", async () => {
 test("a deeper folder is taken when every part of it is a plain name", async () => {
   const good = ["loras", "Some/model/unet", "a/b/c/d/e/f/g/h"];
   const bad = ["../x", "a/../b", "a/./b", "/a", "a/", "a//b", "C:/a", "a\\b", "a/nul", "a/b.", ""];
+  bad.push(
+    "a/ ",
+    "a/b ",
+    "a/NUL.x/b",
+    "a/com1",
+    "a/COM¹",
+    "a/CONIN$",
+    "\\\\host\\share",
+    "a/b:c",
+    "a/\0",
+  );
   bad.push("a/b/c/d/e/f/g/h/i", `${"a".repeat(150)}/${"b".repeat(60)}`);
   const models = [...good, ...bad].map((dest) => ({ ...lora("x", "x"), dest }));
   const jobs = Bun.serve({
@@ -305,6 +316,29 @@ test("files of one name in different folders are kept apart", async () => {
     "Nested/one/vae/model.safetensors",
   ]);
   expect(getUnreadModels()).toContain("Nested/two/vae/model.safetensors");
+});
+
+test("a model that ComfyUI lists by its folder only is not taken for unread", async () => {
+  const model = { ...lora("model.safetensors", "from the net"), dest: "diffusers/some/unet" };
+  await syncModels("servers", [model]);
+  const comfy = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => Response.json([]) });
+  await checkModelsAreRead(`http://127.0.0.1:${comfy.port}`);
+  await comfy.stop(true);
+  expect(getReadyModels()).toContain("diffusers/some/unet/model.safetensors");
+});
+
+test("a path as long as they come does not hold up the other models", async () => {
+  const long = {
+    ...lora("n".repeat(120), "from the net"),
+    dest: `${"d".repeat(99)}/${"e".repeat(99)}`,
+  };
+  const plain = lora("after-long", "from the net");
+  await syncModels("servers", [long, plain]);
+  expect(getReadyModels()).toContain("loras/after-long");
+  // Windows may refuse it, and then it has to say so.
+  const failed = modelTasks().map(({ key, state }) => [key, state]);
+  if (failed.length > 0) expect(failed).toEqual([[`${long.dest}/${long.filename}`, "failed"]]);
+  else expect(getReadyModels()).toContain(`${long.dest}/${long.filename}`);
 });
 
 test.skipIf(process.platform === "win32")(

@@ -286,6 +286,8 @@ export function getUnreadModels(): string[] {
 
 /** What ComfyUI lists in every folder. A file of another kind is not judged by it. */
 const LISTED = /\.(safetensors|sft|ckpt|pt|pt2|pth|bin|pkl)$/i;
+/** A folder ComfyUI lists by the folders in it, so no file there is ever in the list. */
+const LISTS_FOLDERS = "diffusers";
 /** Folders ComfyUI lists under a newer name. */
 const RENAMED: Record<string, string> = { unet: "diffusion_models", clip: "text_encoders" };
 
@@ -296,7 +298,7 @@ const RENAMED: Record<string, string> = { unet: "diffusion_models", clip: "text_
  */
 export async function checkModelsAreRead(comfyUrl: string): Promise<void> {
   const byFolder = Map.groupBy(
-    [...ready.keys()].filter((key) => LISTED.test(key)),
+    [...ready.keys()].filter((key) => LISTED.test(key) && !key.startsWith(`${LISTS_FOLDERS}/`)),
     (key) => key.slice(0, key.indexOf("/")),
   );
   await Promise.all(
