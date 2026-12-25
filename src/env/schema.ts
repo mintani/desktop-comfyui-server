@@ -13,7 +13,7 @@ import { z } from "zod";
 export const SCHEMA_VERSION = 1;
 
 /** Names Windows gives to devices; a folder cannot be called any of them. */
-const RESERVED = /^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i;
+const RESERVED = /^(con|prn|aux|nul|conin\$|conout\$|(com|lpt)[\d¹²³])( *\.|$)/i;
 
 /** A file or folder name that Windows can hold too, in any script. */
 export function isPortableName(value: string): boolean {
