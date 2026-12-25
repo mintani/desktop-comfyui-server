@@ -93,6 +93,8 @@ export const JOB_STALL_MS =
  */
 export const JOB_RETRIES = Number(process.env.JOB_RETRIES ?? "2");
 export const RETRY_DELAY_MS = Number(process.env.RETRY_DELAY_MS ?? "10000");
+/** The first wait before one of several results is sent again; it doubles each time. */
+export const UPLOAD_RETRY_MS = Number(process.env.UPLOAD_RETRY_MS ?? "2000");
 
 export const AUTO_UPDATE = (process.env.AUTO_UPDATE ?? "false") !== "false";
 export const UPDATE_CHECK_INTERVAL_MS = Number(process.env.UPDATE_CHECK_INTERVAL_MS ?? "60000");

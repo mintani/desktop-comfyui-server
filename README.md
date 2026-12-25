@@ -388,6 +388,7 @@ has a reason, `{ "error": "…" }` is the shape the app knows how to show.
 | POST   | `/jobs/claim`              | —                                  | `ClaimedJob` (below), or `204` if idle | 10 s    | every 5 s while accepting     |
 | GET    | `/jobs/:jobId/source`      | —                                  | the input video, raw                   | 30 min  | when the claim has `sourceVideo` |
 | POST   | `/jobs/:jobId/result`      | the produced file, raw             | any 2xx                                | 120 s, and 16 s for each MB | after a run that made a file  |
+| PUT    | `/jobs/:jobId/results/:index` | one of several files, raw       | any 2xx                                | as for `result` | after a run whose claim asked for `results` |
 | POST   | `/jobs/:jobId/complete`    | `{ data }` (below)                 | any 2xx                                | 10 s    | after `result`, or at once    |
 | POST   | `/jobs/:jobId/fail`        | `{ reason }`                       | any 2xx                                | 10 s    | when a run gives up           |
 | POST   | `/jobs/:jobId/release`     | `{ reason }`                       | any 2xx, or `404`                      | 3 s     | when shut down during a job   |
@@ -423,7 +424,12 @@ without `link` the server can still be added by hand.
   "modelTasks": [                   // the other missing ones: waiting | checking | downloading; absent from *Test*
     { "model": "vae/bar.safetensors", "state": "downloading" }
   ],
-  "features": ["source-video"],     // what this app can take besides images and text
+  "features": [                     // what a server may only send to an app that names it
+    "source-video",                 // a claim with an input video
+    "nested-models",                // a manifest with a dest of several folders
+    "multiple-results",             // a claim with workflow.results
+    "unload"                        // a claim with workflow.unload
+  ],
   "environment": {                  // what ComfyUI here is made of; absent from *Test*
     "schemaVersion": 1,
     "mode": "managed",              // "own" for a ComfyUI the user installed
@@ -496,14 +502,17 @@ whether the host is alive; the mode only decides whether `claim` is called, and
 
 - **absent or `null`** — the workflow marked active on the Workflows page.
 - **a string** — a workflow file of that name in the host's workflows folder.
-- **an object** `{ "presetId", "workflowJson", "triggerWords" }` — the server
+- **an object** `{ "presetId", "workflowJson", "triggerWords", "results"?, "unload"? }` — the server
   ships the workflow itself. `workflowJson` is an API-format workflow as a
   string; before it is queued the host replaces the literal input values
   `"__INPUT_IMAGE__"` (the first input image's filename as uploaded, with
   `"__INPUT_IMAGE_2__"`, `"__INPUT_IMAGE_3__"` … for the ones after it),
   `"__INPUT_VIDEO__"` (the input video's), `"__SEED__"` (a random seed) and every occurrence of `__TRIGGER_WORDS__`
   inside a string (`triggerWords`, or empty when `null`). `params` is ignored
-  for these.
+  for these. `results` asks for [several files](#several-results) instead of one.
+  With `"unload": true` the host has ComfyUI let go of its models when the run is
+  over, also a failed one, for a workflow whose models would leave no room for
+  the next job.
 
 Input images come as `sourceImages`, in the order the workflow's image loaders
 take them, or — for a single image — as the `sourceImageBase64` /
@@ -567,6 +576,30 @@ a server never sees a job stay assigned forever.
 the job unfinished, nothing is wrong with the job, and it should go back in the
 queue.
 
+#### Several results
+
+A workflow the server ships can name a list of files in ComfyUI's history, by the
+node and the key it is under:
+
+```jsonc
+"results": { "nodeId": "9", "key": "compositor_layers" }
+```
+
+The host then sends every file of that list and nothing else, in its order, each
+to `PUT /jobs/:jobId/results/:index`, counting from 0. When all are there it calls
+`/complete` with their number beside the data:
+`{ "results": 23, "data": [ … ] }`. What a node says about its files, such as the
+name and place of each layer, is in `data` as usual.
+
+A file that breaks off, or is answered with 408, 429 or a 5xx, is sent again up to
+five times, about a minute in all, and the files before it are not repeated. The
+same goes for `/complete`. So a number or a `/complete` can arrive twice when only
+the answer was lost: keep the last file, and answer both with a 2xx. Any other
+refusal fails the job, as does a run that made no such files or more than 200.
+
+An app without `multiple-results` in `features` ignores `results` and sends its one
+main file to `/result`, so give it no such job.
+
 ### Manifest
 
 A server that wants jobs to run against particular model files can publish
@@ -589,7 +622,7 @@ preset only to hosts that hold its models.
           "url": "https://…/foo.safetensors",
           "sha256": "<64 hex chars>",
           "sizeBytes": 2132625894,
-          "dest": "checkpoints",          // a folder directly under models/
+          "dest": "checkpoints",          // a folder under models/, or a path like "Some/model/unet"
           "minComfyui": "0.38.0",         // optional: the first ComfyUI that loads it
           "minCuda": "13.0"               // optional: the PyTorch build it needs
         }
@@ -628,9 +661,12 @@ the machine already has is checked and reused instead of downloaded. A `sha256`
 that changes under the same name replaces the file; one the app did not put
 there is kept beside it as `<name>.replaced-…`. The old file stays in use until
 the new one is complete and checked. A download is given up on when nothing has
-arrived for a minute, however long it takes as a whole. `filename` and
-`dest` must be single path segments; anything with a separator
-or made of dots is rejected. `PUT /object-info` follows the same sync and
+arrived for a minute, however long it takes as a whole. `filename` must be a single
+path segment. `dest` can be up to eight of them joined with `/`, 200 characters in
+all, for models that come as a folder of files; an app without `nested-models` in
+`features` leaves out a model with more than one. A segment with another separator,
+made of dots or that Windows cannot hold is rejected. The models of an environment
+lock still go directly under `models/`. `PUT /object-info` follows the same sync and
 carries ComfyUI's `/object_info` verbatim (several megabytes), only when its
 content changed, so a server can build a workflow editor's node palette from
 what the host actually has installed.

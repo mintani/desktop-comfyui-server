@@ -2,7 +2,7 @@ import { Buffer } from "node:buffer";
 import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import { acceptState } from "./accepting";
-import { RunStoppedError, uploadInput } from "./comfy";
+import { RunStoppedError, unloadModels, uploadInput } from "./comfy";
 import { inputDirFor } from "./comfy-dirs";
 import { isComfyStarting } from "./comfy-process";
 import {
@@ -32,6 +32,7 @@ import {
   reportComplete,
   reportFailure,
   sendHeartbeat,
+  uploadNumberedResult,
   uploadResult,
 } from "./upstream";
 import {
@@ -49,7 +50,7 @@ import { activeWorkflowName, runServerWorkflow, runWorkflow } from "./workflow";
 import type { Manifest } from "./models";
 import type { UpstreamServer } from "./upstream";
 import type { RunResult } from "./workflow";
-import type { ClaimedJob, SourceImage } from "./types";
+import type { ClaimedJob, ServerWorkflow, SourceImage } from "./types";
 
 type HeartbeatState = {
   ok: boolean;
@@ -293,6 +294,30 @@ async function deliver(server: UpstreamServer, jobId: string, result: RunResult)
   await reportComplete(server, jobId, result.data);
 }
 
+/** More files than any workflow means to hand over one by one. */
+const MAX_RESULTS = 200;
+
+/**
+ * Hand over every file of one list, in its order, for a server that asked for
+ * them by number. One that breaks off is sent again; those before it stay sent.
+ */
+async function deliverAll(
+  server: UpstreamServer,
+  jobId: string,
+  result: RunResult,
+  { nodeId, key }: NonNullable<ServerWorkflow["results"]>,
+): Promise<void> {
+  const files = result.outputs.filter((output) => output.nodeId === nodeId && output.key === key);
+  if (files.length === 0) throw new Error(`the run made no files in ${key} of node ${nodeId}`);
+  if (files.length > MAX_RESULTS) throw new Error(`the run made ${files.length} files to send`);
+  for (const [index, file] of files.entries()) {
+    if (released) throw new Error("the job was handed back");
+    await uploadNumberedResult(server, jobId, index, file.url);
+  }
+  if (released) throw new Error("the job was handed back");
+  await reportComplete(server, jobId, result.data, files.length);
+}
+
 async function processJob(server: UpstreamServer, claimed: ClaimedJob) {
   // A workflow object rides inside the claim: run that,
   // not a local file. Strings and absence keep the existing local-file path.
@@ -361,7 +386,7 @@ async function processJob(server: UpstreamServer, claimed: ClaimedJob) {
 async function processServerWorkflowJob(
   server: UpstreamServer,
   claimed: ClaimedJob,
-  spec: import("./types").ServerWorkflow,
+  spec: ServerWorkflow,
 ) {
   const label = `preset:${spec.presetId}`;
   console.log(`[worker] job ${claimed.jobId} started (${server.name}, ${label})`);
@@ -377,8 +402,14 @@ async function processServerWorkflowJob(
     const videoFilename = claimed.sourceVideo ? await uploadVideo(server, claimed) : undefined;
     const result = await runServerWorkflow(spec, { imageFilenames, videoFilename }, (promptId) =>
       markQueued(job, promptId),
-    );
-    await deliver(server, claimed.jobId, result);
+    ).finally(async () => {
+      if (!spec.unload) return;
+      await unloadModels(COMFY_URL).catch((err: unknown) => {
+        console.error("[worker] could not unload the models:", message(err));
+      });
+    });
+    if (spec.results) await deliverAll(server, claimed.jobId, result, spec.results);
+    else await deliver(server, claimed.jobId, result);
 
     completeJob(job, result.outputs, result.data);
     console.log(`[worker] job ${claimed.jobId} completed`);
