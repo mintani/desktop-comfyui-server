@@ -370,6 +370,7 @@ export function collectOutputs(baseUrl: string, entry: HistoryEntry): RunOutput[
           type: file.type ?? "output",
           kind: classify(file.filename, bucket),
           url: viewUrl(baseUrl, file),
+          key: bucket,
         });
       }
     }
@@ -456,6 +457,15 @@ async function cancelPrompt(baseUrl: string, promptId: string): Promise<void> {
   if (holds(queue.queue_running, promptId)) {
     await postJson(`${baseUrl}/interrupt`, { prompt_id: promptId });
   }
+}
+
+/**
+ * Have ComfyUI let go of every model once nothing runs. `free_memory` also
+ * empties its cache of node outputs, which is where a custom node that loads
+ * models by itself keeps them.
+ */
+export async function unloadModels(baseUrl: string): Promise<void> {
+  await postJson(`${baseUrl}/free`, { unload_models: true, free_memory: true });
 }
 
 /** Ask ComfyUI to abort whatever it is running now. */

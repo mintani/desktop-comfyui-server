@@ -36,6 +36,8 @@ export type RunOutput = {
   type: string;
   kind: OutputKind;
   url: string;
+  /** The list of the node's output it was in; absent in older histories. */
+  key?: string;
 };
 
 /**
@@ -109,6 +111,10 @@ export type ServerWorkflow = {
   presetId: string;
   workflowJson: string;
   triggerWords: string | null;
+  /** Send every file of this list, numbered, instead of the one main result. */
+  results?: { nodeId: string; key: string };
+  /** Have ComfyUI let go of its models once the run is over. */
+  unload?: boolean;
 };
 
 /** One input image as a claim carries it. */

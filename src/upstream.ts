@@ -6,13 +6,14 @@
  * page (or seed them with `SERVER_n_*` in `.env`) and the agent additionally
  * claims queued jobs from them, asking the highest-priority server first.
  *
- * The protocol is seven endpoints under `/api/internal/hosts/:hostId`, all
+ * The protocol is eight endpoints under `/api/internal/hosts/:hostId`, all
  * authenticated with `Authorization: Bearer <secret>`:
  *
  * - `POST /heartbeat`                 — report ComfyUI status, may return `{ pendingJobs, manifestVersion }`
  * - `POST /jobs/claim`                — take the next job, or 204 when idle
  * - `GET /jobs/:jobId/source`         — the input video, for a claim that announced one
  * - `POST /jobs/:jobId/result`        — upload the produced file as the raw body
+ * - `PUT /jobs/:jobId/results/:index` — upload one of several, for a claim that asked for them
  * - `POST /jobs/:jobId/complete`      — mark done, with `{ data }`: what the run reported besides files
  * - `POST /jobs/:jobId/fail`          — mark failed with `{ reason }`
  * - `POST /jobs/:jobId/release`       — hand a claimed job back, optional
@@ -27,6 +28,7 @@
  * names, or the page the user is looking at.
  */
 
+import { UPLOAD_RETRY_MS } from "./config";
 import type { DiskSpace } from "./disk-space";
 import type { EnvironmentReport } from "./env/schema";
 import type { ModelFailure } from "./model-failure";
@@ -266,7 +268,7 @@ export async function claimLinkCode(url: string, code: string): Promise<LinkedHo
  * What a server may only send to an app that says it can take it. An older app
  * would run such a job without the part it does not know.
  */
-const FEATURES = ["source-video"];
+const FEATURES = ["source-video", "nested-models", "multiple-results", "unload"];
 
 function authHeaders(server: UpstreamServer): Record<string, string> {
   return {
@@ -416,7 +418,22 @@ function toServerWorkflow(value: Record<string, unknown>): ServerWorkflow {
   if (triggerWords !== null && triggerWords !== undefined && typeof triggerWords !== "string") {
     throw new Error("workflow.triggerWords is not a string");
   }
-  return { presetId, workflowJson, triggerWords: triggerWords ?? null };
+  return {
+    presetId,
+    workflowJson,
+    triggerWords: triggerWords ?? null,
+    results: toResultsChoice(value.results),
+    unload: value.unload === true,
+  };
+}
+
+function toResultsChoice(value: unknown): ServerWorkflow["results"] {
+  if (value === undefined || value === null) return undefined;
+  if (!isRecord(value)) throw new Error("workflow.results is not an object");
+  const nodeId = optionalString(value.nodeId);
+  const key = optionalString(value.key);
+  if (!nodeId || !key) throw new Error("workflow.results needs a nodeId and a key");
+  return { nodeId, key };
 }
 
 /**
@@ -544,19 +561,65 @@ export async function uploadResult(
   jobId: string,
   fileUrl: string,
 ): Promise<void> {
+  await sendFile(server, "POST", ["jobs", jobId, "result"], fileUrl);
+}
+
+/** The server or ComfyUI said no, and would say it again. */
+class RefusedError extends Error {}
+
+function refusal(status: number, message: string): Error {
+  const passing = status >= 500 || status === 408 || status === 429;
+  return passing ? new Error(message) : new RefusedError(message);
+}
+
+const UPLOAD_TRIES = 6;
+
+/** Try again what broke off on the way, waiting twice as long each time. */
+async function withRetries(what: string, send: () => Promise<void>): Promise<void> {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return await send();
+    } catch (err) {
+      if (err instanceof RefusedError || attempt >= UPLOAD_TRIES) throw err;
+      const wait = UPLOAD_RETRY_MS * 2 ** (attempt - 1);
+      const reason = err instanceof Error ? err.message : String(err);
+      console.error(`[worker] ${what} failed: ${reason} — again in ${Math.round(wait / 1000)} s`);
+      await Bun.sleep(wait);
+    }
+  }
+}
+
+/** Upload one of several results. The server keeps the last file sent for a number. */
+export async function uploadNumberedResult(
+  server: UpstreamServer,
+  jobId: string,
+  index: number,
+  fileUrl: string,
+): Promise<void> {
+  await withRetries(`sending result ${index} of job ${jobId}`, () =>
+    sendFile(server, "PUT", ["jobs", jobId, "results", String(index)], fileUrl),
+  );
+}
+
+async function sendFile(
+  server: UpstreamServer,
+  method: "POST" | "PUT",
+  path: string[],
+  fileUrl: string,
+): Promise<void> {
   // One limit for both ends, because the file is read from one as it goes to the other.
   const signal = AbortSignal.timeout(transferTimeout(await sizeOf(fileUrl).catch(() => 0)));
   const fileRes = await fetch(fileUrl, { signal });
   if (!fileRes.ok || !fileRes.body) {
-    throw new Error(`fetching the output failed: HTTP ${fileRes.status}`);
+    throw refusal(fileRes.status, `fetching the output failed: HTTP ${fileRes.status}`);
   }
   const contentType = fileRes.headers.get("content-type") ?? "application/octet-stream";
   const contentLength = fileRes.headers.get("content-length");
 
   const res = await fetch(
-    `${server.url}/api/internal/hosts/${encodePath(server.hostId, "jobs", jobId, "result")}`,
+    `${server.url}/api/internal/hosts/${encodePath(server.hostId, ...path)}`,
     {
-      method: "POST",
+      method,
       headers: {
         Authorization: `Bearer ${server.secret}`,
         "Content-Type": contentType,
@@ -568,7 +631,7 @@ export async function uploadResult(
   );
   if (!res.ok) {
     const message = (await res.text().catch(() => "")).slice(0, REASON_LIMIT) || String(res.status);
-    throw new Error(`uploading the result failed: HTTP ${res.status} ${message}`);
+    throw refusal(res.status, `uploading the result failed: HTTP ${res.status} ${message}`);
   }
 }
 
@@ -581,22 +644,36 @@ export async function uploadResult(
  * Swallowing a failure here would strand the job: the upstream keeps it in the
  * assigned state, and claim only hands out pending ones, so it is never retried.
  * Throw and let the caller report it as a failure instead.
+ *
+ * `results` is how many numbered files went before it. A server that takes those
+ * also takes this call twice, so it is tried again when it breaks off.
  */
 export async function reportComplete(
   server: UpstreamServer,
   jobId: string,
   data: RunData[],
+  results?: number,
+): Promise<void> {
+  const send = () => postComplete(server, jobId, { data, results });
+  if (results === undefined) await send();
+  else await withRetries(`completing job ${jobId}`, send);
+}
+
+async function postComplete(
+  server: UpstreamServer,
+  jobId: string,
+  body: { data: RunData[]; results?: number },
 ): Promise<void> {
   const res = await fetch(
     `${server.url}/api/internal/hosts/${encodePath(server.hostId, "jobs", jobId, "complete")}`,
     {
       method: "POST",
       headers: authHeaders(server),
-      body: JSON.stringify({ data }),
+      body: JSON.stringify(body),
       signal: AbortSignal.timeout(10_000),
     },
   );
-  if (!res.ok) throw new Error(`complete rejected: HTTP ${res.status}`);
+  if (!res.ok) throw refusal(res.status, `complete rejected: HTTP ${res.status}`);
 }
 
 /**

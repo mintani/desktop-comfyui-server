@@ -13,4 +13,5 @@ process.env.MODEL_STALL_MS = "600";
 process.env.DOWNLOAD_PIECE_BYTES = String(1024 * 1024);
 process.env.HEARTBEAT_INTERVAL_MS = "50";
 process.env.POLL_INTERVAL_MS = "50";
+process.env.UPLOAD_RETRY_MS = "10";
 process.env.UI_PORT = "0";
