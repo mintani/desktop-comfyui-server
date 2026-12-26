@@ -17,6 +17,7 @@
     "check-types": "tsc --noEmit",
     "test": "bun test",
     "test:e2e": "bun run test/e2e/environment.ts",
+    "csp": "bun run scripts/build-csp.ts",
     "schemas": "bun run scripts/build-schemas.ts",
     "prepare": "lefthook install"
   },

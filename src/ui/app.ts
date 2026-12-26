@@ -8,6 +8,7 @@
  */
 
 import { LANGS, isKey, lang, locale, onLangChange, setLang, t } from "./i18n";
+import { remember } from "./remember";
 import { upstreamsToSave } from "./upstreams";
 import type { Key, Lang } from "./i18n";
 
@@ -110,6 +111,8 @@ type EnvironmentView = {
 };
 
 type State = {
+  /** The version of the server that answered, which is the app's own. */
+  version: string;
   comfy: {
     url: string;
     comfyStatus: "available" | "busy" | "unavailable";
@@ -186,6 +189,7 @@ function el<T extends HTMLElement>(id: string): T {
 }
 
 const nodes = {
+  appVersion: el("app-version"),
   comfyUrl: el("comfy-url"),
   comfyPower: el<HTMLButtonElement>("comfy-power"),
   comfyPower2: el<HTMLButtonElement>("comfy-power-2"),
@@ -1418,6 +1422,7 @@ let latestState: State | null = null;
 
 function render(state: State): void {
   latestState = state;
+  nodes.appVersion.textContent = `v${state.version}`;
   nodes.comfyUrl.textContent = state.comfy.url;
   renderVitals(state);
   renderEnvironment(state);
@@ -1476,12 +1481,7 @@ function applyTheme(mode: ThemeMode): void {
     mode === "dark" || (mode === "system" && prefersDark.matches),
   );
   document.documentElement.dataset["theme"] = mode;
-
-  try {
-    localStorage.setItem("theme", mode);
-  } catch {
-    // Private mode — the choice simply will not survive a reload.
-  }
+  remember("theme", mode);
 
   for (const button of themeButtons) {
     button.setAttribute("aria-pressed", String(button.dataset["themeChoice"] === mode));

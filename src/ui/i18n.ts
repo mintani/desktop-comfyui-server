@@ -17,6 +17,8 @@
  * and translating them would mean a second protocol between the two halves.
  */
 
+import { recall, remember } from "./remember";
+
 export const LANGS = [
   /** `label` is the switch, `name` names the language in itself. */
   { code: "en", label: "EN", name: "English", locale: "en-GB" },
@@ -513,20 +515,14 @@ export function isKey(value: string): value is Key {
 }
 
 const DEFAULT_LANG: Lang = LANGS[0].code;
-const STORAGE_KEY = "lang";
 
 function isLang(value: unknown): value is Lang {
   return LANGS.some((entry) => entry.code === value);
 }
 
 function remembered(): Lang {
-  try {
-    const stored = localStorage.getItem(STORAGE_KEY);
-    return isLang(stored) ? stored : DEFAULT_LANG;
-  } catch {
-    // Private mode — the default, and the choice lasts for this tab only.
-    return DEFAULT_LANG;
-  }
+  const stored = recall("lang");
+  return isLang(stored) ? stored : DEFAULT_LANG;
 }
 
 let current: Lang = remembered();
@@ -583,12 +579,7 @@ export function onLangChange(listener: () => void): void {
 export function setLang(next: Lang): void {
   current = next;
   document.documentElement.lang = next;
-
-  try {
-    localStorage.setItem(STORAGE_KEY, next);
-  } catch {
-    // Private mode — the choice simply will not survive a reload.
-  }
+  remember("lang", next);
 
   translateDom();
   for (const listener of listeners) listener();

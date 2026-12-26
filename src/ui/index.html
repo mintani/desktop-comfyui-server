@@ -5,9 +5,8 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <!--
       Everything the page loads or talks to is this server. Scripts are the
-      bundled module plus the theme script below, allowed by its hash: if you
-      edit that script, recompute the hash with
-        bun -e 'const s = await Bun.file("src/ui/index.html").text(); const m = /<script>([\s\S]*?)<\/script>/.exec(s); console.log(new Bun.CryptoHasher("sha256").update(m[1]).digest("base64"))'
+      bundled module plus the theme script below, allowed by its hash:
+      `bun run csp` writes it, and so does the commit hook.
       Inline styles stay allowed: the progress bar sets its width that way, and
       a style attribute cannot run code. Fonts are allowed as data: because the
       bundler inlines them into the stylesheet. Sent as a meta tag because the
@@ -15,7 +14,7 @@
     -->
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'self'; script-src 'self' 'sha256-ZJy3UuKHQs/zRWSEcpG7Bu0tZBXLhIw6d0sCOCmg9I8='; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self'; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'"
+      content="default-src 'self'; script-src 'self' 'sha256-FbZOd7GBehZQvlJrWXtnt/tyeFoYxhMa6Jq18bNgGP0='; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self'; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'"
     />
     <title>Desktop ComfyUI Server</title>
     <link
@@ -33,10 +32,15 @@
       (function () {
         var mode = "light";
         var lang = "";
+        /* The same as `recall` in remember.ts. */
+        function read(name) {
+          var found = new RegExp("(?:^|; )ui_" + name + "=([^;]*)").exec(document.cookie);
+          return found ? found[1] : localStorage.getItem(name);
+        }
         try {
-          var stored = localStorage.getItem("theme");
+          var stored = read("theme");
           if (stored === "light" || stored === "dark" || stored === "system") mode = stored;
-          lang = localStorage.getItem("lang") || "";
+          lang = read("lang") || "";
         } catch (err) {
           /* private mode — fall back to the defaults */
         }
@@ -66,7 +70,10 @@
             <circle cx="22" cy="16" r="3.5" />
           </g>
         </svg>
-        <span><span class="dim">desktop-comfyui-</span>server</span>
+        <span>
+          <span class="dim">desktop-comfyui-</span>server
+          <span class="mono version" id="app-version"></span>
+        </span>
       </div>
 
       <div class="topbar-side">

@@ -1,4 +1,8 @@
 import { dirname, join, resolve } from "node:path";
+import { version } from "../package.json";
+
+/** The version of this app. A single-file build carries the one it was built from. */
+export const APP_VERSION = version;
 
 /** Repository root — `src/` sits directly under it. */
 export const ROOT_DIR = dirname(import.meta.dir);
