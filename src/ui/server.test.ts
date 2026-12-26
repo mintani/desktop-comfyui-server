@@ -26,6 +26,12 @@ async function save(rows: UpstreamRow[]): Promise<UpstreamRow[]> {
   return body.upstreams.map((row) => ({ ...row, secret: "" }));
 }
 
+test("the page is told the version in package.json", async () => {
+  const res = await fetch(`http://127.0.0.1:${ui.port}/api/state`);
+  const { version } = (await res.json()) as { version: string };
+  expect(version).toBe((await Bun.file("package.json").json()).version);
+});
+
 test("permission to send an environment is saved, withdrawn, and tied to the address", async () => {
   const row = {
     id: "",

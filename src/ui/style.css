@@ -283,6 +283,16 @@ a {
   color: var(--muted-foreground);
 }
 
+/* Inside the name's span, so it sits on the same baseline. */
+.wordmark .version {
+  margin-inline-start: var(--space-3xs);
+  color: var(--muted-foreground);
+  font-size: var(--text-2xs);
+  font-weight: 400;
+  letter-spacing: 0;
+  white-space: nowrap;
+}
+
 .topbar-side {
   display: flex;
   align-items: center;

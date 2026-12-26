@@ -110,6 +110,8 @@ type EnvironmentView = {
 };
 
 type State = {
+  /** The version of the server that answered, which is the app's own. */
+  version: string;
   comfy: {
     url: string;
     comfyStatus: "available" | "busy" | "unavailable";
@@ -186,6 +188,7 @@ function el<T extends HTMLElement>(id: string): T {
 }
 
 const nodes = {
+  appVersion: el("app-version"),
   comfyUrl: el("comfy-url"),
   comfyPower: el<HTMLButtonElement>("comfy-power"),
   comfyPower2: el<HTMLButtonElement>("comfy-power-2"),
@@ -1418,6 +1421,7 @@ let latestState: State | null = null;
 
 function render(state: State): void {
   latestState = state;
+  nodes.appVersion.textContent = `v${state.version}`;
   nodes.comfyUrl.textContent = state.comfy.url;
   renderVitals(state);
   renderEnvironment(state);
