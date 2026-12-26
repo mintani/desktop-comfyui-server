@@ -4,6 +4,10 @@
 pre-commit:
   parallel: true
   jobs:
+    - name: csp
+      run: bun run csp
+      glob: "src/ui/index.html"
+      stage_fixed: true
     - name: oxlint
       run: bun oxlint --fix {staged_files}
       glob: "*.{ts,tsx,js,jsx}"

@@ -8,6 +8,7 @@
  */
 
 import { LANGS, isKey, lang, locale, onLangChange, setLang, t } from "./i18n";
+import { remember } from "./remember";
 import { upstreamsToSave } from "./upstreams";
 import type { Key, Lang } from "./i18n";
 
@@ -1480,12 +1481,7 @@ function applyTheme(mode: ThemeMode): void {
     mode === "dark" || (mode === "system" && prefersDark.matches),
   );
   document.documentElement.dataset["theme"] = mode;
-
-  try {
-    localStorage.setItem("theme", mode);
-  } catch {
-    // Private mode — the choice simply will not survive a reload.
-  }
+  remember("theme", mode);
 
   for (const button of themeButtons) {
     button.setAttribute("aria-pressed", String(button.dataset["themeChoice"] === mode));
