@@ -4,6 +4,7 @@ import { agentSnapshot, applyUpstreamChange } from "../agent";
 import { interrupt, viewUrl } from "../comfy";
 import { comfyProcessState, isComfyOurs, startComfy, stopComfy } from "../comfy-process";
 import {
+  APP_VERSION,
   COMFY_URL,
   JOB_STALL_MS,
   JOB_TIMEOUT_MS,
@@ -83,6 +84,7 @@ async function handleState(): Promise<Response> {
   const settings = await loadSettings();
 
   return Response.json({
+    version: APP_VERSION,
     comfy: { url: COMFY_URL, ...latestStatus() },
     comfyProcess: await comfyProcessState(),
     environment: await environmentSnapshot(),
