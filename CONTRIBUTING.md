@@ -34,6 +34,17 @@ rather than by everyone scanning a list.
 `lefthook` runs oxlint and oxfmt over staged files on commit. CI repeats them
 along with `tsc --noEmit`, and compiles the Rust shell with clippy.
 
+`bun run test:e2e own` tries a real ComfyUI on the CPU; see
+`test/e2e/environment.ts`. Run `bun run schemas` after changing
+`src/env/schema.ts`.
+
+## Adding a language
+
+Put it in `LANGS` at the top of `src/ui/i18n.ts` and run `bun run check-types`.
+Every string that still needs translating is reported with its line, and the
+header switch picks the new one up on its own. The tray menu is English only for
+now: the page's language lives in the browser, which the shell cannot read.
+
 ## Releasing
 
 ### Versions

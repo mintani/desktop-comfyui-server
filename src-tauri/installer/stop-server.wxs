@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  What hooks.nsh does, for the MSI: end the server that runs from the folder
+  being updated, before Windows Installer looks for files in use.
+-->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Fragment>
+    <!-- A fragment is left out unless something in it is referenced, so
+         tauri.conf.json names this component. -->
+    <DirectoryRef Id="INSTALLDIR">
+      <Component Id="StopServer" Guid="36A12677-7508-4DB9-9699-725225DA9DC8" Win64="yes">
+        <RegistryValue Root="HKMU" Key="Software\[Manufacturer]\[ProductName]" Name="StopServer" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </DirectoryRef>
+
+    <CustomAction
+      Id="StopServer"
+      Directory="INSTALLDIR"
+      Execute="immediate"
+      Return="ignore"
+      ExeCommand="powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command &quot;Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -eq (Join-Path $PWD 'comfyui-server.exe') } | ForEach-Object { taskkill /F /T /PID $_.ProcessId; Wait-Process -Id $_.ProcessId -Timeout 10 -ErrorAction SilentlyContinue }&quot;" />
+    <InstallExecuteSequence>
+      <Custom Action="StopServer" Before="InstallValidate">WIX_UPGRADE_DETECTED</Custom>
+    </InstallExecuteSequence>
+  </Fragment>
+</Wix>
