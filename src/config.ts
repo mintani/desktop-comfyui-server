@@ -53,6 +53,12 @@ export const COMFY_READY_TIMEOUT_MS = Number(process.env.COMFY_READY_TIMEOUT_MS 
  */
 export const EXIT_WHEN_IDLE_MS = Number(process.env.EXIT_WHEN_IDLE_MS ?? "0");
 
+/**
+ * Shut down when standard input says anything or closes. The desktop app holds
+ * the other end, so the server ends with it even when the app crashes.
+ */
+export const STOP_WITH_STDIN = (process.env.STOP_WITH_STDIN ?? "false") !== "false";
+
 export const UI_ENABLED = (process.env.UI_ENABLED ?? "true") !== "false";
 
 /**

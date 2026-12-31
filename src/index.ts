@@ -2,7 +2,15 @@ import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { releaseInFlight, removeInputVideo, startAgent, stopAgent } from "./agent";
 import { startComfy, startComfyWatch, stopComfy } from "./comfy-process";
-import { COMFY_AUTOSTART, COMFY_URL, DATA_DIR, UI_ENABLED, UI_TOKEN, WORKFLOW_DIR } from "./config";
+import {
+  COMFY_AUTOSTART,
+  COMFY_URL,
+  DATA_DIR,
+  STOP_WITH_STDIN,
+  UI_ENABLED,
+  UI_TOKEN,
+  WORKFLOW_DIR,
+} from "./config";
 import { runEnvCommand } from "./env/cli";
 import { startEnvironment, stopEnvironment } from "./env/manager";
 import { releaseOwnership } from "./env/store";
@@ -113,3 +121,9 @@ async function shutdown() {
 
 process.on("SIGTERM", () => void shutdown());
 process.on("SIGINT", () => void shutdown());
+
+// Windows has no signal that asks a process to end, so the desktop app does it this way.
+if (STOP_WITH_STDIN) {
+  await Bun.stdin.stream().getReader().read();
+  await shutdown();
+}

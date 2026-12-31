@@ -202,9 +202,10 @@ a server never sees a job stay assigned forever.
 
 `/release` means the opposite of a failure: the machine is being shut down with
 the job unfinished, nothing is wrong with the job, and it should go back in the
-queue. It is sent when the server process is asked to stop (`SIGTERM`, `SIGINT`).
-*Quit* in the desktop app ends that process at once and sends nothing, so watch
-for missing heartbeats and for `currentJob` as well.
+queue. It is sent when the server process is asked to stop (`SIGTERM`, `SIGINT`),
+and when the desktop app installs an update or crashes. *Quit* in the desktop app
+ends that process at once and sends nothing, so watch for missing heartbeats and
+for `currentJob` as well.
 
 ### Several results
 

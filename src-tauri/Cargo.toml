@@ -21,7 +21,7 @@ tauri-plugin-updater = "2"
 # updater plugin brings its own for the releases endpoint.
 reqwest = { version = "0.12", default-features = false, features = ["json"] }
 serde_json = "1"
-tokio = { version = "1", features = ["time"] }
+tokio = { version = "1", features = ["sync", "time"] }
 uuid = { version = "1", features = ["v4"] }
 
 [profile.release]
