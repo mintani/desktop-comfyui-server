@@ -8,7 +8,7 @@
 //! window onto it. Everything the window shows is the management UI already in
 //! `src/ui`, so the two ways of running this tool cannot drift apart.
 //!
-//! Four things are handed to the server that the command line would otherwise
+//! Five things are handed to the server that the command line would otherwise
 //! have to provide:
 //!
 //! - `DATA_DIR` — a real directory to write to. The bundled server is a single
@@ -16,6 +16,8 @@
 //! - `UI_PORT=0` — the server picks a free port itself and says which on its
 //!   first lines of output, so the app never collides with a server the user
 //!   is already running, and nothing else can slip onto the port in between.
+//! - `STOP_WITH_STDIN` — the server shuts down when this app writes to its
+//!   standard input or is gone, so it never outlives the app.
 //! - `UI_TOKEN` — a fresh secret each launch, so nothing else on the machine
 //!   can drive a server that can start processes.
 //! - the window, which is the only thing holding that token.
@@ -38,6 +40,7 @@ use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use tauri_plugin_shell::process::{CommandChild, CommandEvent};
 use tauri_plugin_shell::ShellExt;
 use tauri_plugin_updater::UpdaterExt;
+use tokio::sync::watch;
 use uuid::Uuid;
 
 const WINDOW: &str = "main";
@@ -45,6 +48,10 @@ const WINDOW: &str = "main";
 /// How often a tray app that runs for weeks looks for a new release, on top
 /// of the check at launch.
 const UPDATE_CHECK_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// How long the server gets to end by itself: it hands its job back, which may
+/// take 3 seconds, and stops ComfyUI, which may take 8.
+const STOP_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// The folder this app owns under the platform's data directory. Deliberately
 /// the project name rather than the bundle identifier, which is what
@@ -117,6 +124,8 @@ impl ModeItems {
 /// The parts of the shell that outlive a single handler.
 struct Shell {
     server: Mutex<Option<CommandChild>>,
+    /// Turns true once the server has ended.
+    server_ended: watch::Receiver<bool>,
     /// Mirrors the stored setting, read when the window is closed.
     close_action: Mutex<String>,
     /// Set by the tray's Quit, so the close handler stops intercepting.
@@ -145,6 +154,30 @@ fn show_window(app: &AppHandle) {
         let _ = window.unminimize();
         let _ = window.set_focus();
     }
+}
+
+/// Ask the server to shut down, and kill it when it does not in time.
+async fn stop_server(app: &AppHandle) {
+    let shell = app.state::<Shell>();
+    let child = shell
+        .server
+        .lock()
+        .ok()
+        .and_then(|mut server| server.take());
+    let Some(mut child) = child else {
+        return;
+    };
+
+    let mut ended = shell.server_ended.clone();
+    if child.write(b"stop\n").is_ok()
+        && tokio::time::timeout(STOP_TIMEOUT, ended.wait_for(|ended| *ended))
+            .await
+            .is_ok()
+    {
+        return;
+    }
+    eprintln!("[app] the server did not stop in time, killing it");
+    let _ = child.kill();
 }
 
 /// Look for a newer release and offer it. `quiet` is the automatic path:
@@ -191,7 +224,8 @@ fn offer_update(app: &AppHandle, update: tauri_plugin_updater::Update) {
     let handle = app.clone();
     app.dialog()
         .message(format!(
-            "Version {} is available (you have {}).\n\nInstall it now? The app restarts when it finishes.",
+            "Version {} is available (you have {}).\n\nInstall it now? The app restarts when it finishes. \
+             Anything still generating is stopped, and a job from a job server is handed back to it.",
             update.version, update.current_version,
         ))
         .title("Update available")
@@ -204,19 +238,28 @@ fn offer_update(app: &AppHandle, update: tauri_plugin_updater::Update) {
                 return;
             }
             tauri::async_runtime::spawn(async move {
-                // On Windows the installer takes over and this process exits on
-                // its own — the exit handler below kills the sidecar with it.
-                // restart() is for the platforms where it does not.
-                match update.download_and_install(|_, _| {}, || {}).await {
+                let failed = |err| {
+                    eprintln!("[update] install failed: {err}");
+                    handle
+                        .dialog()
+                        .message(format!("Installing the update failed: {err}"))
+                        .title("Update failed")
+                        .kind(MessageDialogKind::Error)
+                };
+                let installer = match update.download(|_, _| {}, || {}).await {
+                    Ok(installer) => installer,
+                    Err(err) => return failed(err).show(|_| {}),
+                };
+
+                // On Windows install() ends this process without RunEvent::Exit,
+                // and the installer cannot replace a server that still runs.
+                stop_server(&handle).await;
+                match update.install(installer) {
                     Ok(()) => handle.restart(),
+                    // The server is gone by now, so the app has to start over.
                     Err(err) => {
-                        eprintln!("[update] install failed: {err}");
-                        handle
-                            .dialog()
-                            .message(format!("Installing the update failed: {err}"))
-                            .title("Update failed")
-                            .kind(MessageDialogKind::Error)
-                            .show(|_| {});
+                        let app = handle.clone();
+                        failed(err).show(move |_| app.restart());
                     }
                 }
             });
@@ -293,6 +336,7 @@ fn main() {
                     ("UI_HOSTNAME".to_string(), "127.0.0.1".to_string()),
                     ("UI_PORT".to_string(), "0".to_string()),
                     ("UI_TOKEN".to_string(), token.clone()),
+                    ("STOP_WITH_STDIN".to_string(), "true".to_string()),
                     (
                         "DATA_DIR".to_string(),
                         data_dir.to_string_lossy().into_owned(),
@@ -300,8 +344,10 @@ fn main() {
                 ]))
                 .spawn()?;
 
+            let (ended_tx, server_ended) = watch::channel(false);
             app.manage(Shell {
                 server: Mutex::new(Some(child)),
+                server_ended,
                 close_action: Mutex::new("tray".to_string()),
                 quitting: AtomicBool::new(false),
             });
@@ -327,6 +373,7 @@ fn main() {
                         }
                         CommandEvent::Terminated(payload) => {
                             eprintln!("[app] the server exited: {:?}", payload.code);
+                            let _ = ended_tx.send(true);
                         }
                         _ => {}
                     }

@@ -106,7 +106,7 @@ Closing the window does not stop anything. The app stays in the tray with:
 | **Open** | brings the window back |
 | **Generation** | the three states above, *Stopped* asking first |
 | **Stop ComfyUI** | stops the ComfyUI this app started |
-| **Check for updates** | asks GitHub for a newer release now |
+| **Check for updates** | asks GitHub for a newer release now. Installing one stops what is still generating, and hands a job from a job server back to it |
 | **Quit** | stops the app and its server at once, without shutting ComfyUI down first. Use **Stop ComfyUI** before it |
 
 Three things are set from the app's settings button rather than the tray:
